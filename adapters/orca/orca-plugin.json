@@ -1,0 +1,72 @@
+{
+  "manifestVersion": 2,
+  "id": "multi-repo-diff",
+  "name": "Multi-Repo Diff Review",
+  "version": "0.1.0",
+  "description": "Multi-repository and symlinked-workspace diff review with live workspace follow, inline comments, per-hunk Git actions, terminal write-back, and status bar counter.",
+  "license": "MIT",
+  "repository": "https://github.com/ysydhc/multi-repo-diff",
+  "homepage": "https://github.com/ysydhc/multi-repo-diff#readme",
+  "engines": {
+    "orca": ">=1.4.259"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "multi-repo-diff",
+        "title": "Multi-Repo Diff",
+        "icon": "branch",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "mrd-status",
+        "icon": "branch",
+        "text": "Diff",
+        "tooltip": "Multi-Repo Diff: click to refresh active workspace changes",
+        "command": "mrd.refresh"
+      }
+    ],
+    "commands": [
+      {
+        "id": "mrd.refresh",
+        "title": "Multi-Repo Diff: Refresh Active Workspace",
+        "when": "workspace"
+      },
+      {
+        "id": "mrd.sendReview",
+        "title": "Multi-Repo Diff: Send Review Drafts to Terminal",
+        "when": "workspace"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "mrd.refresh",
+        "key": "Mod+Shift+D",
+        "when": "workspace"
+      }
+    ],
+    "events": [
+      { "on": "workspace.changed" },
+      { "on": "agent.status.changed" },
+      { "on": "workspace.created" },
+      { "on": "workspace.removed" }
+    ],
+    "hooks": [
+      { "event": "agent.tool.after" }
+    ]
+  },
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
+    { "kind": "agent:read" },
+    { "kind": "terminal:send" },
+    { "kind": "storage:own" },
+    { "kind": "notifications:show" }
+  ]
+}

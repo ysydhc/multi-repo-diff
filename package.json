@@ -1,0 +1,26 @@
+{
+  "name": "multi-repo-diff",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Universal multi-repository & symlinked-workspace inline diff review engine with Paseo, Orca, Antigravity MCP App, Cursor, and Codex adapters.",
+  "license": "MIT",
+  "author": "ysydhc",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ysydhc/multi-repo-diff.git"
+  },
+  "homepage": "https://github.com/ysydhc/multi-repo-diff#readme",
+  "type": "module",
+  "scripts": {
+    "test": "node --test tests/core.test.mjs tests/mcp-server.test.mjs",
+    "test:core": "node --test tests/core.test.mjs",
+    "sync:paseo": "node scripts/sync-paseo-core.mjs",
+    "sync:orca": "node scripts/sync-orca-core.mjs",
+    "build": "node scripts/sync-paseo-core.mjs && node scripts/sync-orca-core.mjs",
+    "verify:paseo": "npm --prefix adapters/paseo run typecheck",
+    "verify:orca": "orca plugin validate . --json && orca plugin check . --json && orca plugin test ./adapters/orca --json"
+  },
+  "engines": {
+    "node": ">=22.6.0"
+  }
+}

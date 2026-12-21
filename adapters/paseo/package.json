@@ -1,0 +1,56 @@
+{
+  "name": "paseo-plugin-multi-repo-diff",
+  "version": "0.1.0",
+  "description": "Review changes across multi-repo workspaces, symlinked repositories, and Git worktrees with inline line comments, per-hunk actions, and batch send-to-agent",
+  "license": "MIT",
+  "author": "ysydhc",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ysydhc/multi-repo-diff.git",
+    "directory": "adapters/paseo"
+  },
+  "homepage": "https://github.com/ysydhc/multi-repo-diff#readme",
+  "bugs": {
+    "url": "https://github.com/ysydhc/multi-repo-diff/issues"
+  },
+  "keywords": [
+    "paseo",
+    "paseo-plugin",
+    "git",
+    "diff",
+    "code-review",
+    "multi-repo",
+    "worktree",
+    "symlinks"
+  ],
+  "files": [
+    "paseo-plugin.json",
+    "OVERVIEW.md",
+    "OVERVIEW.zh-CN.md",
+    "LICENSE",
+    "index.client.tsx",
+    "index.server.ts",
+    "client/",
+    "server/",
+    "shared/"
+  ],
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "devDependencies": {
+    "@getpaseo/plugin": "*",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "react": "19.1.0",
+    "react-native": "0.81.5",
+    "typescript": "^5.8.0",
+    "zod": "^4.4.3"
+  },
+  "peerDependencies": {
+    "@getpaseo/plugin": ">=0.21.1",
+    "react": ">=19",
+    "react-native": ">=0.81",
+    "zod": "^4.0.0"
+  }
+}

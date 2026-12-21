@@ -1,0 +1,14 @@
+{
+  "id": "multi-repo-diff",
+  "name": "Multi-Repo Diff Review",
+  "description": "Review changes across multi-repo folders, symlinked repositories, and Git worktrees with inline comments and batch send-to-agent",
+  "requirements": {
+    "paseo": ">=0.21.1"
+  },
+  "translations": {
+    "zh-CN": {
+      "name": "多仓联合 Diff 审查",
+      "description": "跨多仓库、软链接子仓与 Worktree 逐行挂批注并批量打回给智能体"
+    }
+  }
+}

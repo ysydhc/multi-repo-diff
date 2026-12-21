@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "multi-repo-diff": {
+      "command": "node",
+      "args": [
+        "/ABSOLUTE/PATH/TO/multi-repo-diff/adapters/mcp-app/src/server.mjs"
+      ]
+    }
+  }
+}
