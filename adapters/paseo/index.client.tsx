@@ -2,6 +2,7 @@ import type { PluginClientContext, PluginWorkspaceLayout } from "@getpaseo/plugi
 import { z } from "zod";
 import { MultiRepoDiffPanel } from "./client/panel";
 import { createMultiRepoDiffPillComponent } from "./client/pill";
+import { MultiRepoDiffSettingsScreen } from "./client/settings-screen";
 
 export const mrdPanelParamsSchema = z.object({
   scope: z.enum(["smart", "working", "unstaged", "staged", "head-1"]).optional(),
@@ -84,6 +85,29 @@ export default function contribute(client: PluginClientContext) {
       Component: MultiRepoDiffPanel,
     }),
   );
+
+  if (typeof client.addSettingsScreen === "function") {
+    cleanups.push(
+      client.addSettingsScreen({
+        id: "multi-repo-diff-settings",
+        title: "Multi-Repo Diff",
+        icon: "GitPullRequestArrow",
+        Component: MultiRepoDiffSettingsScreen,
+      }),
+    );
+    cleanups.push(
+      client.addCommandCenterItem({
+        id: "multi-repo-diff-settings",
+        title: "Multi-Repo Diff Settings & Guide",
+        icon: "Settings",
+        keywords: ["diff", "review", "settings", "guide", "multi-repo", "多仓", "设置", "说明"],
+        context: "global",
+        onSelect({ openSettings }) {
+          openSettings("multi-repo-diff-settings");
+        },
+      }),
+    );
+  }
 
   if (typeof client.addAction === "function") {
     cleanups.push(

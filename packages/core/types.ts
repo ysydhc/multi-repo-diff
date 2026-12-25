@@ -144,6 +144,18 @@ export interface FileReviewProgress {
   lineComments: DraftLineComment[];
 }
 
+export interface SentBatchRecord {
+  id: string;
+  sentAt: string;
+  prompt: string;
+  generalComment: string;
+  files: Record<string, FileReviewProgress>;
+  commentCount: number;
+  targetAgentId?: string;
+  targetAgentTitle?: string;
+  targetSessionId?: string;
+}
+
 export interface WorkspaceReviewDrafts {
   workspaceKey: string;
   rootPath: string;
@@ -156,6 +168,7 @@ export interface WorkspaceReviewDrafts {
     generalComment: string;
     files: Record<string, FileReviewProgress>;
   };
+  sentHistory?: SentBatchRecord[];
 }
 
 export interface ScanSnapshotResult {

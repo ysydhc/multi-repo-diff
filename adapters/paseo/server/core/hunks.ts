@@ -3,7 +3,7 @@ import { readFile, stat } from "node:fs/promises";
 import { hasHeadCommit, resolveSmartBaseRef, runGit } from "./git";
 import { parsePathKey, resolveSafeInside, resolveSafeRealInside } from "./paths";
 import { computeFileStateHash, discoverRepositories, type RootTarget } from "./scanner";
-import type { DiffHunk, DiffLine, DiffScope, DiscoveredRepo } from "./types";
+import type { DiffHunk, DiffLine, DiffScope, DiscoveredRepo, FileDiffStatus } from "./types";
 
 const MAX_DIFF_BYTES = 1024 * 1024;
 const DEFAULT_MAX_DIFF_LINES = 1800;
@@ -103,6 +103,16 @@ async function isBinaryWorktreeFile(absPath: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+function inferTrackedDiffStatus(diffStdout: string): FileDiffStatus {
+  for (const line of diffStdout.split("\n")) {
+    if (line.startsWith("@@ ")) break;
+    if (line.startsWith("deleted file mode ")) return "deleted";
+    if (line.startsWith("new file mode ")) return "added";
+    if (line.startsWith("rename from ") || line.startsWith("copy from ")) return "renamed";
+  }
+  return "modified";
 }
 
 export async function getRepoFileHunks(input: {
@@ -316,7 +326,7 @@ export async function getRepoFileHunks(input: {
     const fileHash = await computeFileStateHash(
       repo.entryPath,
       parsed.path,
-      isUntracked ? "untracked" : "modified",
+      isUntracked ? "untracked" : inferTrackedDiffStatus(diffStdout),
       scope,
     );
     return {

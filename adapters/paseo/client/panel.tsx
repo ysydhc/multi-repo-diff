@@ -14,6 +14,7 @@ import { copyText } from "@getpaseo/plugin/client/ui";
 import {
   mrdApplyHunkRpc,
   mrdBuildPromptRpc,
+  mrdClearDraftsRpc,
   mrdContextRpc,
   mrdDiscardRpc,
   mrdHunksRpc,
@@ -60,6 +61,22 @@ import {
   type TreeGroupSection,
 } from "./tree";
 
+const CYBER_MAGENTA = "#FF2E97";
+const CYBER_VIOLET = "#8B5CF6";
+const CYBER_COLORS = {
+  surface0: "#070B14",
+  surface1: "#0D1322",
+  surface2: "#131C31",
+  border: "#1E2E4E",
+  foreground: "#E4F2FF",
+  foregroundMuted: "#7D9BB8",
+  accent: "#00F0FF",
+  accentForeground: "#061018",
+  statusSuccess: "#00FF9C",
+  statusWarning: "#FFC857",
+  statusDanger: "#FF3864",
+};
+
 function withAlpha(hex: string, alpha: number): string {
   const clean = hex.trim();
   if (!/^#[0-9a-fA-F]{6}$/.test(clean)) return hex;
@@ -88,6 +105,43 @@ interface AgentTarget {
   title: string;
   provider: string;
   status?: string;
+  sessionId?: string;
+}
+
+interface SentBatchItem {
+  id: string;
+  sentAt: string;
+  prompt: string;
+  commentCount: number;
+  targetAgentId?: string;
+  targetAgentTitle?: string;
+  targetSessionId?: string;
+}
+
+type TargetResolutionKind =
+  | "pinned"
+  | "pinned_missing"
+  | "matched_one"
+  | "matched_multi"
+  | "auto_tab"
+  | "fallback_one"
+  | "none";
+
+function agentMatchesSessionId(ag: AgentTarget, rawSid: string): boolean {
+  if (!rawSid) return false;
+  if (ag.id === rawSid || ag.sessionId === rawSid) return true;
+  const norm = (s: string) => s.replace(/^(?:agy|paseo):/i, "");
+  return norm(ag.id) === norm(rawSid) || (ag.sessionId ? norm(ag.sessionId) === norm(rawSid) : false);
+}
+
+function formatShortTime(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso.slice(11, 16);
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  const hh = String(d.getHours()).padStart(2, "0");
+  const min = String(d.getMinutes()).padStart(2, "0");
+  return `${mm}-${dd} ${hh}:${min}`;
 }
 
 function extractClientSessionFromPaseoAgent(a: Record<string, unknown>): string | undefined {
@@ -301,6 +355,7 @@ export function MultiRepoDiffPanel({
   const contextRpc = useRpc(mrdContextRpc);
   const saveDraftRpc = useRpc(mrdSaveDraftRpc);
   const buildPromptRpc = useRpc(mrdBuildPromptRpc);
+  const clearDraftsRpc = useRpc(mrdClearDraftsRpc);
   const restoreRpc = useRpc(mrdRestoreLastSentRpc);
   const stageRpc = useRpc(mrdStageRpc);
   const discardRpc = useRpc(mrdDiscardRpc);
@@ -310,6 +365,7 @@ export function MultiRepoDiffPanel({
   const verModeRpc = useRpc(mrdVerModeRpc);
 
   const [lang, setLang] = useState<UiLocale>(DEFAULT_UI_LOCALE);
+  const [cyberMode, setCyberMode] = useState<boolean>(true);
   const userPickedLangRef = useRef(false);
   const langRef = useRef<UiLocale>(lang);
   langRef.current = lang;
@@ -352,6 +408,13 @@ export function MultiRepoDiffPanel({
   const [progress, setProgress] = useState<Record<string, AnnotatedFileProgress>>({});
   const [draftCount, setDraftCount] = useState<number>(0);
   const [hasLastSent, setHasLastSent] = useState<boolean>(false);
+  const [sentHistory, setSentHistory] = useState<SentBatchItem[]>([]);
+  const [drawerTab, setDrawerTab] = useState<"send" | "comments" | "history">("send");
+  const [expandedHistoryId, setExpandedHistoryId] = useState<string | null>(null);
+  const [confirmDeleteBatch, setConfirmDeleteBatch] = useState<boolean>(false);
+  const [deletingBatch, setDeletingBatch] = useState<boolean>(false);
+  const [editingItemKey, setEditingItemKey] = useState<string | null>(null);
+  const [editingItemText, setEditingItemText] = useState<string>("");
   const [loadingScan, setLoadingScan] = useState<boolean>(false);
   const [scanError, setScanError] = useState<string | null>(null);
 
@@ -376,6 +439,10 @@ export function MultiRepoDiffPanel({
   const [moreActionsOpen, setMoreActionsOpen] = useState<boolean>(false);
 
   const [containerWidth, setContainerWidth] = useState<number>(0);
+  const [containerHeight, setContainerHeight] = useState<number>(0);
+  const [drawerHeight, setDrawerHeight] = useState<number>(380);
+  const [drawerExpanded, setDrawerExpanded] = useState<boolean>(false);
+  const dragStartRef = useRef<{ y: number; height: number } | null>(null);
   const isNarrowPane = layout.compact || (containerWidth > 0 && containerWidth < 580);
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(true);
   const [viewMode, setViewMode] = useState<"unified" | "split">("unified");
@@ -388,6 +455,10 @@ export function MultiRepoDiffPanel({
   const [sendOpen, setSendOpen] = useState<boolean>(false);
   const [agents, setAgents] = useState<AgentTarget[]>([]);
   const [selectedAgentId, setSelectedAgentId] = useState<string>("new");
+  const [agentPickerOpen, setAgentPickerOpen] = useState<boolean>(false);
+  const [batchMatchedAgentIds, setBatchMatchedAgentIds] = useState<string[]>([]);
+  const [sessionAgentIdMap, setSessionAgentIdMap] = useState<Record<string, string>>({});
+  const [targetStatus, setTargetStatus] = useState<TargetResolutionKind>("none");
   const [deliveryMode, setDeliveryMode] = useState<"queue" | "interrupt">("queue");
   const [previewPrompt, setPreviewPrompt] = useState<string>("");
   const [sending, setSending] = useState<boolean>(false);
@@ -501,6 +572,7 @@ export function MultiRepoDiffPanel({
         setProgress(res.progress);
         setDraftCount(res.draftCount);
         setHasLastSent(res.hasLastSent);
+        setSentHistory(res.sentHistory ?? []);
         setScanError(res.error);
 
         if (initializedRootRef.current !== cwd) {
@@ -629,7 +701,10 @@ export function MultiRepoDiffPanel({
   );
   loadFileHunksRef.current = loadFileHunks;
 
+  const lastAutoReloadRef = useRef<{ pathKey: string; fileHash: string } | null>(null);
+
   useEffect(() => {
+    lastAutoReloadRef.current = null;
     if (selectedKey) {
       void loadFileHunks(selectedKey, false);
     } else {
@@ -663,6 +738,7 @@ export function MultiRepoDiffPanel({
       setProgress(saved.progress);
       setDraftCount(saved.draftCount);
       setHasLastSent(saved.hasLastSent);
+      if (saved.sentHistory) setSentHistory(saved.sentHistory);
     },
     [cwd, rpcSessionHint, saveDraftRpc, scope],
   );
@@ -825,15 +901,24 @@ export function MultiRepoDiffPanel({
 
   useEffect(() => {
     if (
-      selectedFile &&
-      currentFileHash &&
-      selectedFile.fileHash &&
-      selectedFile.fileHash !== currentFileHash &&
-      hunkStatus !== "loading" &&
-      !activeAnchor
+      !selectedFile ||
+      !currentFileHash ||
+      !selectedFile.fileHash ||
+      selectedFile.fileHash === currentFileHash ||
+      hunkStatus === "loading" ||
+      activeAnchor
     ) {
-      void loadFileHunks(selectedFile.pathKey, false);
+      return;
     }
+    const last = lastAutoReloadRef.current;
+    if (last && last.pathKey === selectedFile.pathKey && last.fileHash === selectedFile.fileHash) {
+      return;
+    }
+    lastAutoReloadRef.current = {
+      pathKey: selectedFile.pathKey,
+      fileHash: selectedFile.fileHash,
+    };
+    void loadFileHunks(selectedFile.pathKey, false);
   }, [activeAnchor, currentFileHash, hunkStatus, loadFileHunks, selectedFile]);
 
   const handleOpenSourceFile = useCallback(() => {
@@ -1151,6 +1236,24 @@ export function MultiRepoDiffPanel({
     [generalComment, persistProgress, progress],
   );
 
+  const editLineComment = useCallback(
+    (pathKey: string, commentId: string, nextBody: string) => {
+      const trimmed = nextBody.trim();
+      if (!trimmed) return;
+      const map = toInputMap(progress);
+      const cur = map[pathKey];
+      if (!cur) return;
+      map[pathKey] = {
+        ...cur,
+        lineComments: cur.lineComments.map((c) =>
+          c.id === commentId ? { ...c, body: trimmed } : c,
+        ),
+      };
+      void persistProgress(generalComment, map);
+    },
+    [generalComment, persistProgress, progress],
+  );
+
   const saveFileComment = useCallback(
     (pathKey: string, note: string) => {
       setProgress((prev) => {
@@ -1334,15 +1437,22 @@ export function MultiRepoDiffPanel({
     t,
   ]);
 
-  const openSendPanel = useCallback(async () => {
+  const openSendPanel = useCallback(async (opts?: { tab?: "send" | "comments" | "history" }) => {
     if (!cwd) return;
+    const targetTab = opts?.tab ?? (draftCount > 0 ? "send" : "history");
     setSendOpen(true);
+    setDrawerTab(targetTab);
+    setConfirmDeleteBatch(false);
+    setEditingItemKey(null);
+    setAgentPickerOpen(false);
     if (isNarrowPane) setMobileView("send");
+    if (targetTab !== "send") return;
     try {
       await flushPendingDraftSave();
       const [built, listed] = await Promise.all([
         buildPromptRpc({
           cwd,
+          workspaceId,
           scope,
           ...(rpcSessionHint ? { sessionId: rpcSessionHint } : {}),
           includeViewedSummary: true,
@@ -1351,7 +1461,10 @@ export function MultiRepoDiffPanel({
         paseo.agents.list(),
       ]);
       setPreviewPrompt(built.prompt);
-      const wsAgents = listed.entries
+      if (!built.prompt.trim()) {
+        setDrawerTab("history");
+      }
+      const wsAgents: AgentTarget[] = listed.entries
         .map(({ agent }) => agent)
         .filter(
           (a) =>
@@ -1363,18 +1476,62 @@ export function MultiRepoDiffPanel({
           title: a.title?.trim() || a.id,
           provider: a.provider,
           status: a.status,
+          sessionId: extractClientSessionFromPaseoAgent(a as unknown as Record<string, unknown>),
         }));
       setAgents(wsAgents);
-      if (wsAgents.length > 0) {
-        setSelectedAgentId((prev) => {
-          if (prev !== "new" && wsAgents.some((a) => a.id === prev)) return prev;
-          if (autoTabAgentId && wsAgents.some((a) => a.id === autoTabAgentId)) {
-            return autoTabAgentId;
-          }
-          return wsAgents[0]!.id;
-        });
+
+      const sidMap = built.sessionAgentIdMap ?? {};
+      setSessionAgentIdMap(sidMap);
+      const normSid = (s: string) => s.replace(/^(?:agy|paseo):/i, "");
+      const resolveAgentForSid = (sid: string): AgentTarget | undefined => {
+        const mappedId = sidMap[sid] ?? sidMap[`agy:${normSid(sid)}`] ?? sidMap[normSid(sid)];
+        if (mappedId) {
+          const hit = wsAgents.find((ag) => ag.id === mappedId);
+          if (hit) return hit;
+        }
+        return wsAgents.find((ag) => agentMatchesSessionId(ag, sid));
+      };
+
+      const matchedSids = built.matchedSessionIds ?? [];
+      const batchMatchIds = new Set<string>();
+      for (const sid of matchedSids) {
+        const hit = resolveAgentForSid(sid);
+        if (hit) batchMatchIds.add(hit.id);
+      }
+      const batchMatches = wsAgents.filter((ag) => batchMatchIds.has(ag.id));
+      setBatchMatchedAgentIds(batchMatches.map((ag) => ag.id));
+
+      if (pinnedSessionId) {
+        const pinnedMatch = resolveAgentForSid(pinnedSessionId);
+        if (pinnedMatch) {
+          setSelectedAgentId(pinnedMatch.id);
+          setTargetStatus("pinned");
+          setAgentPickerOpen(false);
+        } else {
+          setSelectedAgentId("");
+          setTargetStatus("pinned_missing");
+          setAgentPickerOpen(true);
+        }
+      } else if (batchMatches.length === 1) {
+        setSelectedAgentId(batchMatches[0]!.id);
+        setTargetStatus("matched_one");
+        setAgentPickerOpen(false);
+      } else if (batchMatches.length > 1) {
+        setSelectedAgentId("");
+        setTargetStatus("matched_multi");
+        setAgentPickerOpen(true);
+      } else if (autoTabAgentId && wsAgents.some((a) => a.id === autoTabAgentId)) {
+        setSelectedAgentId(autoTabAgentId);
+        setTargetStatus("auto_tab");
+        setAgentPickerOpen(false);
+      } else if (wsAgents.length === 1) {
+        setSelectedAgentId(wsAgents[0]!.id);
+        setTargetStatus("fallback_one");
+        setAgentPickerOpen(false);
       } else {
         setSelectedAgentId("new");
+        setTargetStatus("none");
+        setAgentPickerOpen(false);
       }
     } catch (err) {
       setBanner(err instanceof Error ? err.message : String(err));
@@ -1383,9 +1540,11 @@ export function MultiRepoDiffPanel({
     autoTabAgentId,
     buildPromptRpc,
     cwd,
+    draftCount,
     flushPendingDraftSave,
     isNarrowPane,
     paseo.agents,
+    pinnedSessionId,
     rpcSessionHint,
     scope,
     workspaceId,
@@ -1393,6 +1552,11 @@ export function MultiRepoDiffPanel({
 
   const submitBatchReview = useCallback(async () => {
     if (!cwd || sending) return;
+    if (!selectedAgentId) {
+      setAgentPickerOpen(true);
+      setBanner(t.paseoPickTargetFirst);
+      return;
+    }
     setSending(true);
     try {
       await flushPendingDraftSave();
@@ -1401,13 +1565,22 @@ export function MultiRepoDiffPanel({
         scope,
         ...(rpcSessionHint ? { sessionId: rpcSessionHint } : {}),
         includeViewedSummary: true,
-        markAsSent: true,
+        markAsSent: false,
       });
       if (!built.prompt.trim()) {
         setBanner(t.bannerNoComments);
         return;
       }
+
+      let targetAgentId: string | undefined;
+      let targetAgentTitle: string | undefined;
+      let targetSessionId: string | undefined;
+
       if (selectedAgentId !== "new") {
+        const picked = agents.find((a) => a.id === selectedAgentId);
+        targetAgentId = selectedAgentId;
+        targetAgentTitle = picked?.title ?? selectedAgentId;
+        targetSessionId = picked?.sessionId;
         try {
           await paseo.agents.ref(selectedAgentId).send(built.prompt, {
             activeTurnBehavior: deliveryMode,
@@ -1422,12 +1595,36 @@ export function MultiRepoDiffPanel({
         if (!ready || !model) {
           throw new Error("No ready agent provider found to create a review session.");
         }
-        await paseo.workspaces.ref(workspaceId).agents.create({
+        const created = await paseo.workspaces.ref(workspaceId).agents.create({
           config: { provider: `${ready.provider}/${model.id}` },
           prompt: built.prompt,
           title: "Address Multi-Repo Review",
         });
+        targetAgentId = (created as { id?: string } | undefined)?.id;
+        targetAgentTitle = "Address Multi-Repo Review";
       }
+
+      if (draftDebounceTimerRef.current !== null) {
+        clearTimeout(draftDebounceTimerRef.current);
+        draftDebounceTimerRef.current = null;
+      }
+      pendingDraftPayloadRef.current = null;
+      const archived = await buildPromptRpc({
+        cwd,
+        scope,
+        ...(rpcSessionHint ? { sessionId: rpcSessionHint } : {}),
+        includeViewedSummary: true,
+        markAsSent: true,
+        ...(targetAgentId ? { targetAgentId } : {}),
+        ...(targetAgentTitle ? { targetAgentTitle } : {}),
+        ...(targetSessionId ? { targetSessionId } : {}),
+      });
+      setGeneralComment("");
+      setPreviewPrompt("");
+      setDraftCount(archived.draftCount ?? 0);
+      setHasLastSent(true);
+      if (archived.sentHistory) setSentHistory(archived.sentHistory);
+      setConfirmDeleteBatch(false);
       setSendOpen(false);
       if (isNarrowPane) setMobileView("files");
       setBanner(t.bannerSent(built.actionableCount));
@@ -1438,6 +1635,7 @@ export function MultiRepoDiffPanel({
       setSending(false);
     }
   }, [
+    agents,
     buildPromptRpc,
     cwd,
     deliveryMode,
@@ -1455,27 +1653,79 @@ export function MultiRepoDiffPanel({
     workspaceId,
   ]);
 
-  const handleRestoreLast = useCallback(async () => {
+  const handleClearBatch = useCallback(async () => {
+    if (!cwd || deletingBatch) return;
+    if (!confirmDeleteBatch) {
+      setConfirmDeleteBatch(true);
+      return;
+    }
+    setDeletingBatch(true);
+    try {
+      if (draftDebounceTimerRef.current !== null) {
+        clearTimeout(draftDebounceTimerRef.current);
+        draftDebounceTimerRef.current = null;
+      }
+      pendingDraftPayloadRef.current = null;
+      const res = await clearDraftsRpc({
+        cwd,
+        scope,
+        ...(rpcSessionHint ? { sessionId: rpcSessionHint } : {}),
+      });
+      setGeneralComment(res.generalComment);
+      setProgress(res.progress);
+      setDraftCount(res.draftCount);
+      setHasLastSent(res.hasLastSent);
+      setSentHistory(res.sentHistory ?? []);
+      setPreviewPrompt("");
+      setEditingItemKey(null);
+      setConfirmDeleteBatch(false);
+      setBanner(t.paseoBatchDeleted);
+      if ((res.sentHistory?.length ?? 0) === 0) {
+        setSendOpen(false);
+        if (isNarrowPane) setMobileView("diff");
+      } else {
+        setDrawerTab("history");
+      }
+    } catch (err) {
+      setBanner(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDeletingBatch(false);
+    }
+  }, [clearDraftsRpc, confirmDeleteBatch, cwd, deletingBatch, isNarrowPane, rpcSessionHint, scope, t.paseoBatchDeleted]);
+
+  const handleRestoreLast = useCallback(async (batchId?: string) => {
     if (!cwd) return;
     const res = await restoreRpc({
       cwd,
       scope,
       ...(rpcSessionHint ? { sessionId: rpcSessionHint } : {}),
+      ...(batchId ? { batchId } : {}),
     });
     setGeneralComment(res.generalComment);
     setProgress(res.progress);
     setDraftCount(res.draftCount);
     setHasLastSent(res.hasLastSent);
+    if (res.sentHistory) setSentHistory(res.sentHistory);
     setBanner(t.bannerRestored);
-  }, [cwd, restoreRpc, rpcSessionHint, scope, t.bannerRestored]);
+    setSendOpen(true);
+    setDrawerTab("send");
+    void openSendPanel({ tab: "send" });
+  }, [cwd, openSendPanel, restoreRpc, rpcSessionHint, scope, t.bannerRestored]);
 
   const fontBase = theme.fontSize?.base ?? 13;
   const fontSm = Math.max(12, theme.fontSize?.sm ?? 12);
-  const colors = theme.colors;
+  const colors = cyberMode ? CYBER_COLORS : theme.colors;
+  const accentBtnText = cyberMode ? CYBER_COLORS.accentForeground : colors.foreground;
   const warnHex = (colors as Record<string, string>).statusWarning ?? "#e3b341";
-  const addBg = withAlpha(colors.statusSuccess, 0.14);
-  const delBg = withAlpha(colors.statusDanger, 0.14);
-  const accentBg = withAlpha(colors.accent, 0.16);
+  const addBg = withAlpha(colors.statusSuccess, cyberMode ? 0.12 : 0.14);
+  const delBg = withAlpha(colors.statusDanger, cyberMode ? 0.14 : 0.14);
+  const accentBg = withAlpha(colors.accent, cyberMode ? 0.14 : 0.16);
+  const neonGlow = cyberMode
+    ? ({ boxShadow: "0 0 12px rgba(0, 240, 255, 0.35)" } as Record<string, unknown>)
+    : {};
+  const magentaGlow = cyberMode
+    ? ({ boxShadow: "0 0 10px rgba(255, 46, 151, 0.35)" } as Record<string, unknown>)
+    : {};
 
   const verMeta = (level?: VerificationLevel) => {
     switch (level) {
@@ -1790,7 +2040,7 @@ export function MultiRepoDiffPanel({
                 <Text
                   numberOfLines={1}
                   style={{
-                    color: active ? colors.foreground : colors.foregroundMuted,
+                    color: active ? accentBtnText : colors.foregroundMuted,
                     fontSize: 12,
                     fontWeight: active ? "600" : "400",
                   }}
@@ -3020,7 +3270,7 @@ export function MultiRepoDiffPanel({
                   backgroundColor: colors.accent,
                 }}
               >
-                <Text style={{ color: colors.foreground, fontSize: fontSm, fontWeight: "600" }}>
+                <Text style={{ color: accentBtnText, fontSize: fontSm, fontWeight: "600" }}>
                   {t.loadFullDiff}
                 </Text>
               </Pressable>
@@ -3046,43 +3296,116 @@ export function MultiRepoDiffPanel({
                 if (commentBucket.length === 0 && !isDraftEndHere) return null;
                 return (
                   <>
-                    {commentBucket.map((c) => (
-                      <View
-                        key={c.id}
-                        style={{
-                          marginHorizontal: 16,
-                          marginVertical: 4,
-                          padding: 8,
-                          borderRadius: 6,
-                          borderWidth: 1,
-                          borderColor: c.drifted ? colors.statusDanger : colors.accent,
-                          backgroundColor: colors.surface1,
-                          gap: 4,
-                        }}
-                      >
+                    {commentBucket.map((c) => {
+                      const editKey = `inline::${selectedFile.pathKey}::${c.id}`;
+                      const isEditing = editingItemKey === editKey;
+                      return (
                         <View
+                          key={c.id}
                           style={{
-                            flexDirection: "row",
-                            justifyContent: "space-between",
-                            gap: 6,
+                            marginHorizontal: 16,
+                            marginVertical: 4,
+                            padding: 8,
+                            borderRadius: 6,
+                            borderWidth: 1,
+                            borderColor: c.drifted ? colors.statusDanger : colors.accent,
+                            backgroundColor: colors.surface1,
+                            gap: 4,
                           }}
                         >
-                          <Text style={{ flex: 1, color: colors.foregroundMuted, fontSize: 12 }}>
-                            💬 {t.commentLineMeta(c.side, c.startLine, c.endLine)}{" "}
-                            {c.drifted ? t.commentDriftedNote : ""}
-                          </Text>
-                          <Pressable
-                            accessibilityRole="button"
-                            onPress={() => removeLineComment(selectedFile.pathKey, c.id)}
+                          <View
+                            style={{
+                              flexDirection: "row",
+                              justifyContent: "space-between",
+                              alignItems: "center",
+                              gap: 8,
+                            }}
                           >
-                            <Text style={{ color: colors.statusDanger, fontSize: 12 }}>
-                              {t.btnDelete}
+                            <Text style={{ flex: 1, color: colors.foregroundMuted, fontSize: 12 }}>
+                              💬 {t.commentLineMeta(c.side, c.startLine, c.endLine)}{" "}
+                              {c.drifted ? t.commentDriftedNote : ""}
                             </Text>
-                          </Pressable>
+                            {!isEditing && (
+                              <View style={{ flexDirection: "row", gap: 10, flexShrink: 0 }}>
+                                <Pressable
+                                  accessibilityRole="button"
+                                  onPress={() => {
+                                    setEditingItemKey(editKey);
+                                    setEditingItemText(c.body);
+                                  }}
+                                >
+                                  <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+                                    {t.paseoEdit}
+                                  </Text>
+                                </Pressable>
+                                <Pressable
+                                  accessibilityRole="button"
+                                  onPress={() => removeLineComment(selectedFile.pathKey, c.id)}
+                                >
+                                  <Text style={{ color: colors.statusDanger, fontSize: 12 }}>
+                                    {t.btnDelete}
+                                  </Text>
+                                </Pressable>
+                              </View>
+                            )}
+                          </View>
+                          {isEditing ? (
+                            <View style={{ gap: 6 }}>
+                              <TextInput
+                                multiline
+                                autoFocus
+                                value={editingItemText}
+                                onChangeText={setEditingItemText}
+                                style={{
+                                  color: colors.foreground,
+                                  backgroundColor: colors.surface0,
+                                  borderWidth: 1,
+                                  borderColor: colors.accent,
+                                  borderRadius: 6,
+                                  padding: 6,
+                                  minHeight: 40,
+                                  fontSize: fontSm,
+                                }}
+                              />
+                              <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 6 }}>
+                                <Pressable
+                                  accessibilityRole="button"
+                                  onPress={() => {
+                                    setEditingItemKey(null);
+                                    setEditingItemText("");
+                                  }}
+                                  style={{ paddingHorizontal: 8, paddingVertical: 3 }}
+                                >
+                                  <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+                                    {t.btnCancel}
+                                  </Text>
+                                </Pressable>
+                                <Pressable
+                                  accessibilityRole="button"
+                                  onPress={() => {
+                                    editLineComment(selectedFile.pathKey, c.id, editingItemText);
+                                    setEditingItemKey(null);
+                                    setEditingItemText("");
+                                  }}
+                                  style={{
+                                    paddingHorizontal: 10,
+                                    paddingVertical: 3,
+                                    borderRadius: 4,
+                                    backgroundColor: colors.accent,
+                                  }}
+                                >
+                                  <Text style={{ color: accentBtnText, fontSize: 12, fontWeight: "600" }}>
+                                    {t.paseoSave}
+                                  </Text>
+                                </Pressable>
+                              </View>
+                            </View>
+                          ) : (
+                            <Text style={{ color: colors.foreground, fontSize: fontSm }}>{c.body}</Text>
+                          )}
                         </View>
-                        <Text style={{ color: colors.foreground, fontSize: fontSm }}>{c.body}</Text>
-                      </View>
-                    ))}
+                      );
+                    })}
                     {isDraftEndHere && activeAnchor && (
                       <View
                         style={{
@@ -3169,7 +3492,7 @@ export function MultiRepoDiffPanel({
                           >
                             <Text
                               style={{
-                                color: colors.foreground,
+                                color: accentBtnText,
                                 fontSize: fontSm,
                                 fontWeight: "600",
                               }}
@@ -3566,194 +3889,833 @@ export function MultiRepoDiffPanel({
     );
   };
 
-  const renderSendPane = () => (
-    <ScrollView
-      style={{
-        maxHeight: isNarrowPane ? undefined : 280,
-        flex: isNarrowPane ? 1 : undefined,
-        borderTopWidth: isNarrowPane ? 0 : 1,
-        borderColor: colors.border,
-        backgroundColor: colors.surface1,
-        padding: 12,
-      }}
-    >
-      <View style={{ gap: 10, paddingBottom: 16 }}>
-        <Text style={{ color: colors.foreground, fontSize: fontBase, fontWeight: "600" }}>
-          {t.paseoSendHeading(draftCount)}
-        </Text>
-        <TextInput
-          multiline
-          value={generalComment}
-          onChangeText={handleGeneralCommentChange}
-          placeholder={t.generalPlaceholder}
-          placeholderTextColor={colors.foregroundMuted}
+  const renderSendPane = () => {
+    const selectedAgent =
+      selectedAgentId && selectedAgentId !== "new"
+        ? agents.find((a) => a.id === selectedAgentId) ?? null
+        : null;
+    const batchMatchSet = new Set(batchMatchedAgentIds);
+    const orderedAgents = [
+      ...agents.filter((a) => batchMatchSet.has(a.id)),
+      ...agents.filter((a) => !batchMatchSet.has(a.id)),
+    ];
+    const normPinned = pinnedSessionId.replace(/^(?:agy|paseo):/i, "");
+    const pinnedAgentId =
+      sessionAgentIdMap[pinnedSessionId] ??
+      sessionAgentIdMap[`agy:${normPinned}`] ??
+      sessionAgentIdMap[normPinned];
+    const isPinnedAgent = (ag: AgentTarget) =>
+      Boolean(pinnedSessionId) &&
+      (ag.id === pinnedAgentId || agentMatchesSessionId(ag, pinnedSessionId));
+    const targetBadge =
+      targetStatus === "pinned" && selectedAgent && isPinnedAgent(selectedAgent)
+        ? { label: t.paseoTargetPinnedBadge, color: colors.accent, bg: accentBg }
+        : targetStatus === "matched_one" && selectedAgent && batchMatchSet.has(selectedAgent.id)
+          ? { label: t.paseoTargetMatchedBadge, color: colors.statusSuccess, bg: addBg }
+          : (targetStatus === "matched_multi" || targetStatus === "pinned_missing") && !selectedAgentId
+            ? { label: t.paseoTargetMultiBadge, color: warnHex, bg: withAlpha(warnHex, 0.14) }
+            : null;
+    const canSend = !sending && draftCount > 0 && Boolean(selectedAgentId);
+    const maxDrawerH = containerHeight > 0 ? Math.max(460, containerHeight - 92) : 680;
+    const expandedDrawerH =
+      containerHeight > 0 ? Math.max(480, Math.round(containerHeight * 0.72)) : 560;
+    const effectiveDrawerH = Math.min(maxDrawerH, drawerExpanded ? expandedDrawerH : drawerHeight);
+    const pickerMaxH = Math.max(196, effectiveDrawerH - 180);
+
+    // Flatten pending comments for the Comments Manager tab
+    type PendingCommentRow =
+      | { key: string; kind: "general"; body: string }
+      | { key: string; kind: "file"; pathKey: string; label: string; body: string }
+      | {
+          key: string;
+          kind: "line";
+          pathKey: string;
+          commentId: string;
+          label: string;
+          lineMeta: string;
+          drifted: boolean;
+          body: string;
+        };
+    const pendingRows: PendingCommentRow[] = [];
+    if (generalComment.trim()) {
+      pendingRows.push({ key: "general", kind: "general", body: generalComment });
+    }
+    for (const [pk, prog] of Object.entries(progress)) {
+      const sepIdx = pk.indexOf("::");
+      const shortLabel =
+        sepIdx >= 0 ? `${pk.slice(0, sepIdx)}/${pk.slice(sepIdx + 2)}` : pk;
+      if (prog.fileComment?.trim()) {
+        pendingRows.push({
+          key: `file::${pk}`,
+          kind: "file",
+          pathKey: pk,
+          label: shortLabel,
+          body: prog.fileComment,
+        });
+      }
+      for (const lc of prog.lineComments) {
+        if (!lc.body.trim()) continue;
+        pendingRows.push({
+          key: `line::${pk}::${lc.id}`,
+          kind: "line",
+          pathKey: pk,
+          commentId: lc.id,
+          label: shortLabel,
+          lineMeta: t.commentLineMeta(lc.side, lc.startLine, lc.endLine),
+          drifted: lc.drifted,
+          body: lc.body,
+        });
+      }
+    }
+
+    const tabs: Array<{ id: "send" | "comments" | "history"; label: string }> = [
+      { id: "send", label: t.paseoTabSend(draftCount) },
+      { id: "comments", label: t.paseoTabComments(pendingRows.length) },
+      { id: "history", label: t.paseoTabHistory(sentHistory.length) },
+    ];
+
+    return (
+      <View
+        style={{
+          height: isNarrowPane ? undefined : effectiveDrawerH,
+          flex: isNarrowPane ? 1 : undefined,
+          borderTopWidth: isNarrowPane ? 0 : 1,
+          borderColor: colors.border,
+          backgroundColor: colors.surface1,
+        }}
+      >
+        {/* Razor-thin Cyber Neon Accent Strip */}
+        {cyberMode && (
+          <View style={{ flexDirection: "row", height: 2, width: "100%" }}>
+            <View style={{ flex: 2, backgroundColor: CYBER_COLORS.accent }} />
+            <View style={{ flex: 1, backgroundColor: CYBER_VIOLET }} />
+            <View style={{ flex: 1, backgroundColor: CYBER_MAGENTA }} />
+          </View>
+        )}
+
+        {/* Drag Handle to Resize Drawer Vertically (desktop & touch) */}
+        {!isNarrowPane && (
+          <View
+            onStartShouldSetResponder={() => true}
+            onMoveShouldSetResponder={() => true}
+            onResponderGrant={(ev) => {
+              dragStartRef.current = {
+                y: ev.nativeEvent.pageY,
+                height: effectiveDrawerH,
+              };
+            }}
+            onResponderMove={(ev) => {
+              const start = dragStartRef.current;
+              if (!start) return;
+              const dy = start.y - ev.nativeEvent.pageY;
+              const next = Math.max(220, Math.min(maxDrawerH, Math.round(start.height + dy)));
+              setDrawerExpanded(false);
+              setDrawerHeight(next);
+            }}
+            onResponderRelease={() => {
+              dragStartRef.current = null;
+            }}
+            style={
+              {
+                height: 10,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: colors.surface0,
+                borderBottomWidth: 1,
+                borderColor: colors.border,
+                cursor: "row-resize",
+              } as never
+            }
+          >
+            <View
+              style={
+                {
+                  width: 48,
+                  height: 3,
+                  borderRadius: 2,
+                  backgroundColor: cyberMode ? CYBER_COLORS.accent : colors.border,
+                  ...(cyberMode ? neonGlow : {}),
+                } as never
+              }
+            />
+          </View>
+        )}
+
+        {/* Fixed Tab Header Row (always visible, never scrolls away) */}
+        <View
           style={{
-            color: colors.foreground,
-            backgroundColor: colors.surface0,
-            borderWidth: 1,
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            paddingHorizontal: 12,
+            paddingVertical: 8,
+            borderBottomWidth: 1,
             borderColor: colors.border,
-            borderRadius: 6,
-            padding: 8,
-            minHeight: 48,
-            fontSize: fontSm,
+            backgroundColor: colors.surface0,
           }}
-        />
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
-          <Text style={{ color: colors.foregroundMuted, fontSize: fontSm }}>
-            {t.paseoTargetAgent}
-          </Text>
-          {agents.map((ag) => {
-            const active = selectedAgentId === ag.id;
-            return (
+        >
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1 }}>
+            {tabs.map((tab) => {
+              const active = drawerTab === tab.id;
+              return (
+                <Pressable
+                  key={tab.id}
+                  accessibilityRole="button"
+                  onPress={() => {
+                    setEditingItemKey(null);
+                    setConfirmDeleteBatch(false);
+                    if (tab.id === "send") {
+                      void openSendPanel({ tab: "send" });
+                    } else {
+                      setDrawerTab(tab.id);
+                    }
+                  }}
+                  style={{
+                    paddingHorizontal: 9,
+                    paddingVertical: 4,
+                    borderRadius: 6,
+                    borderWidth: 1,
+                    borderColor: active ? colors.accent : colors.border,
+                    backgroundColor: active ? accentBg : colors.surface1,
+                  }}
+                >
+                  <Text
+                    style={{
+                      color: active ? colors.foreground : colors.foregroundMuted,
+                      fontSize: 12,
+                      fontWeight: active ? "600" : "400",
+                    }}
+                  >
+                    {tab.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0 }}>
+            {!isNarrowPane && (
               <Pressable
-                key={ag.id}
                 accessibilityRole="button"
-                onPress={() => setSelectedAgentId(ag.id)}
+                onPress={() => setDrawerExpanded((v) => !v)}
                 style={{
                   paddingHorizontal: 8,
                   paddingVertical: 4,
                   borderRadius: 6,
                   borderWidth: 1,
-                  borderColor: active ? colors.accent : colors.border,
-                  backgroundColor: active ? accentBg : colors.surface0,
+                  borderColor: drawerExpanded ? colors.accent : colors.border,
+                  backgroundColor: drawerExpanded ? accentBg : colors.surface1,
                 }}
               >
-                <Text style={{ color: colors.foreground, fontSize: fontSm }}>
-                  {ag.title} ({ag.provider})
+                <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+                  {drawerExpanded ? `⤡ ${t.paseoRestoreDrawer}` : `⤢ ${t.paseoExpandDrawer}`}
                 </Text>
               </Pressable>
-            );
-          })}
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => setSelectedAgentId("new")}
-            style={{
-              paddingHorizontal: 8,
-              paddingVertical: 4,
-              borderRadius: 6,
-              borderWidth: 1,
-              borderColor: selectedAgentId === "new" ? colors.accent : colors.border,
-              backgroundColor: selectedAgentId === "new" ? accentBg : colors.surface0,
-            }}
-          >
-            <Text style={{ color: colors.foreground, fontSize: fontSm }}>{t.paseoNewAgent}</Text>
-          </Pressable>
-        </View>
-
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
-          <Text style={{ color: colors.foregroundMuted, fontSize: fontSm }}>{t.paseoIfBusy}</Text>
-          {(["queue", "interrupt"] as const).map((m) => (
+            )}
             <Pressable
-              key={m}
               accessibilityRole="button"
-              onPress={() => setDeliveryMode(m)}
-              style={{
-                paddingHorizontal: 8,
-                paddingVertical: 4,
-                borderRadius: 6,
-                borderWidth: 1,
-                borderColor: deliveryMode === m ? colors.accent : colors.border,
-                backgroundColor: deliveryMode === m ? accentBg : colors.surface0,
+              onPress={() => {
+                setSendOpen(false);
+                setConfirmDeleteBatch(false);
+                setEditingItemKey(null);
+                if (isNarrowPane) setMobileView("diff");
               }}
+              style={{ paddingHorizontal: 8, paddingVertical: 4 }}
             >
-              <Text style={{ color: colors.foreground, fontSize: fontSm }}>
-                {m === "queue" ? t.paseoQueueSafe : t.paseoInterruptNow}
-              </Text>
+              <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{t.paseoClose}</Text>
             </Pressable>
-          ))}
-        </View>
-
-        {Boolean(previewPrompt) && (
-          <View
-            style={{
-              padding: 8,
-              borderRadius: 6,
-              backgroundColor: colors.surface0,
-              borderWidth: 1,
-              borderColor: colors.border,
-            }}
-          >
-            <Text numberOfLines={6} style={{ color: colors.foregroundMuted, fontSize: 12 }}>
-              {previewPrompt}
-            </Text>
           </View>
-        )}
-
-        <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: 8 }}>
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => {
-              setSendOpen(false);
-              if (isNarrowPane) setMobileView("diff");
-            }}
-            style={{ paddingHorizontal: 10, paddingVertical: 6 }}
-          >
-            <Text style={{ color: colors.foregroundMuted, fontSize: fontSm }}>{t.paseoClose}</Text>
-          </Pressable>
-          <Pressable
-            accessibilityRole="button"
-            disabled={draftCount === 0}
-            onPress={() => void copyBatchMarkdown()}
-            style={{
-              paddingHorizontal: 10,
-              paddingVertical: 6,
-              borderRadius: 6,
-              backgroundColor: colors.surface0,
-              borderWidth: 1,
-              borderColor: colors.border,
-              opacity: draftCount === 0 ? 0.5 : 1,
-            }}
-          >
-            <Text style={{ color: colors.foreground, fontSize: fontSm }}>{t.btnCopyMarkdown}</Text>
-          </Pressable>
-          {Boolean(liveComposer) && (
-            <Pressable
-              accessibilityRole="button"
-              disabled={draftCount === 0}
-              onPress={() => void attachBatchToComposer()}
-              style={{
-                paddingHorizontal: 10,
-                paddingVertical: 6,
-                borderRadius: 6,
-                backgroundColor: colors.surface0,
-                borderWidth: 1,
-                borderColor: draftCount > 0 ? colors.accent : colors.border,
-                opacity: draftCount === 0 ? 0.5 : 1,
-              }}
-            >
-              <Text style={{ color: colors.foreground, fontSize: fontSm, fontWeight: "500" }}>
-                {t.btnAttachPill}
-              </Text>
-            </Pressable>
-          )}
-          <Pressable
-            accessibilityRole="button"
-            disabled={sending || draftCount === 0}
-            onPress={() => void submitBatchReview()}
-            style={{
-              paddingHorizontal: 14,
-              paddingVertical: 6,
-              borderRadius: 6,
-              backgroundColor: draftCount > 0 ? colors.accent : colors.surface0,
-              borderWidth: 1,
-              borderColor: colors.border,
-            }}
-          >
-            <Text style={{ color: colors.foreground, fontSize: fontSm, fontWeight: "600" }}>
-              {sending ? t.paseoSending : t.btnSendToAgent(draftCount)}
-            </Text>
-          </Pressable>
         </View>
+
+        <ScrollView style={{ padding: 12 }}>
+          <View style={{ gap: 10, paddingBottom: 16 }}>
+            {drawerTab === "send" && (
+              <>
+                {draftCount > 0 ? (
+                  <>
+                    <TextInput
+                      multiline
+                      value={generalComment}
+                      onChangeText={handleGeneralCommentChange}
+                      placeholder={t.generalPlaceholder}
+                      placeholderTextColor={colors.foregroundMuted}
+                      style={{
+                        color: colors.foreground,
+                        backgroundColor: colors.surface0,
+                        borderWidth: 1,
+                        borderColor: colors.border,
+                        borderRadius: 6,
+                        padding: 8,
+                        minHeight: 44,
+                        fontSize: fontSm,
+                      }}
+                    />
+
+                    {/* Compact Target Agent Dropdown (replaces flat pill wall) */}
+                    <View style={{ gap: 6 }}>
+                      <View style={{ flexDirection: "row", gap: 8, alignItems: "center" }}>
+                        <Text style={{ color: colors.foregroundMuted, fontSize: fontSm, flexShrink: 0 }}>
+                          {t.paseoTargetAgent}
+                        </Text>
+                        <Pressable
+                          accessibilityRole="button"
+                          onPress={() => setAgentPickerOpen((v) => !v)}
+                          style={{
+                            flex: 1,
+                            minWidth: 0,
+                            flexDirection: "row",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 6,
+                            paddingHorizontal: 8,
+                            paddingVertical: 6,
+                            borderRadius: 6,
+                            borderWidth: 1,
+                            borderColor:
+                              agentPickerOpen
+                                ? colors.accent
+                                : (targetStatus === "matched_multi" || targetStatus === "pinned_missing") && !selectedAgentId
+                                  ? warnHex
+                                  : colors.border,
+                            backgroundColor: colors.surface0,
+                          }}
+                        >
+                          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
+                            {targetBadge && (
+                              <View
+                                style={{
+                                  flexShrink: 0,
+                                  paddingHorizontal: 5,
+                                  paddingVertical: 1,
+                                  borderRadius: 4,
+                                  backgroundColor: targetBadge.bg,
+                                }}
+                              >
+                                <Text style={{ color: targetBadge.color, fontSize: 12, fontWeight: "600" }}>
+                                  {targetBadge.label}
+                                </Text>
+                              </View>
+                            )}
+                            <Text
+                              numberOfLines={1}
+                              style={{
+                                flex: 1,
+                                color: selectedAgentId ? colors.foreground : colors.foregroundMuted,
+                                fontSize: fontSm,
+                              }}
+                            >
+                              {selectedAgentId === "new"
+                                ? t.paseoNewAgent
+                                : selectedAgent
+                                  ? `${selectedAgent.title} (${selectedAgent.provider})`
+                                  : t.paseoTargetPickPlaceholder(batchMatchedAgentIds.length)}
+                            </Text>
+                          </View>
+                          <Text style={{ color: colors.foregroundMuted, fontSize: 12, flexShrink: 0 }}>
+                            {agentPickerOpen ? "▴" : "▾"}
+                          </Text>
+                        </Pressable>
+                      </View>
+
+                      {targetStatus === "matched_multi" && !selectedAgentId && (
+                        <Text style={{ color: warnHex, fontSize: 12 }}>
+                          ⚠ {t.paseoTargetMultiWarning(batchMatchedAgentIds.length)}
+                        </Text>
+                      )}
+                      {targetStatus === "pinned_missing" && !selectedAgentId && (
+                        <Text style={{ color: warnHex, fontSize: 12 }}>
+                          ⚠ {t.paseoTargetPinnedMissingWarning}
+                        </Text>
+                      )}
+
+                      {agentPickerOpen && (
+                        <ScrollView
+                          style={{
+                            maxHeight: pickerMaxH,
+                            borderWidth: 1,
+                            borderColor: colors.border,
+                            borderRadius: 6,
+                            backgroundColor: colors.surface0,
+                          }}
+                        >
+                          <Pressable
+                            accessibilityRole="button"
+                            onPress={() => {
+                              setSelectedAgentId("new");
+                              setAgentPickerOpen(false);
+                            }}
+                            style={{
+                              flexDirection: "row",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              paddingHorizontal: 8,
+                              paddingVertical: 7,
+                              borderBottomWidth: 1,
+                              borderColor: colors.border,
+                              backgroundColor: selectedAgentId === "new" ? accentBg : colors.surface0,
+                            }}
+                          >
+                            <Text
+                              style={{
+                                color: colors.foreground,
+                                fontSize: fontSm,
+                                fontWeight: selectedAgentId === "new" ? "600" : "400",
+                              }}
+                            >
+                              {selectedAgentId === "new" ? "● " : "○ "}
+                              {t.paseoNewAgent}
+                            </Text>
+                          </Pressable>
+                          {orderedAgents.map((ag) => {
+                            const active = selectedAgentId === ag.id;
+                            const isBatchMatch = batchMatchSet.has(ag.id);
+                            const isPinnedThis = isPinnedAgent(ag);
+                            const isAutoTab = Boolean(autoTabAgentId) && ag.id === autoTabAgentId;
+                            return (
+                              <Pressable
+                                key={ag.id}
+                                accessibilityRole="button"
+                                onPress={() => {
+                                  setSelectedAgentId(ag.id);
+                                  setAgentPickerOpen(false);
+                                }}
+                                style={{
+                                  flexDirection: "row",
+                                  alignItems: "center",
+                                  justifyContent: "space-between",
+                                  gap: 8,
+                                  paddingHorizontal: 8,
+                                  paddingVertical: 7,
+                                  borderBottomWidth: 1,
+                                  borderColor: colors.border,
+                                  backgroundColor: active ? accentBg : colors.surface0,
+                                }}
+                              >
+                                <Text
+                                  numberOfLines={1}
+                                  style={{
+                                    flex: 1,
+                                    color: active ? colors.foreground : colors.foregroundMuted,
+                                    fontSize: fontSm,
+                                    fontWeight: active ? "600" : "400",
+                                  }}
+                                >
+                                  {active ? "● " : "○ "}
+                                  {ag.title} ({ag.provider})
+                                </Text>
+                                {isPinnedThis ? (
+                                  <Text style={{ color: colors.accent, fontSize: 12, fontWeight: "600", flexShrink: 0 }}>
+                                    {t.paseoTargetPinnedBadge}
+                                  </Text>
+                                ) : isBatchMatch ? (
+                                  <Text style={{ color: colors.statusSuccess, fontSize: 12, fontWeight: "600", flexShrink: 0 }}>
+                                    {t.paseoTargetBatchTag}
+                                  </Text>
+                                ) : isAutoTab ? (
+                                  <Text style={{ color: colors.foregroundMuted, fontSize: 12, flexShrink: 0 }}>
+                                    {t.paseoTargetAutoTabTag}
+                                  </Text>
+                                ) : null}
+                              </Pressable>
+                            );
+                          })}
+                        </ScrollView>
+                      )}
+                    </View>
+
+                    {selectedAgentId && selectedAgentId !== "new" && (
+                      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
+                        <Text style={{ color: colors.foregroundMuted, fontSize: fontSm }}>{t.paseoIfBusy}</Text>
+                        {(["queue", "interrupt"] as const).map((m) => (
+                          <Pressable
+                            key={m}
+                            accessibilityRole="button"
+                            onPress={() => setDeliveryMode(m)}
+                            style={{
+                              paddingHorizontal: 8,
+                              paddingVertical: 4,
+                              borderRadius: 6,
+                              borderWidth: 1,
+                              borderColor: deliveryMode === m ? colors.accent : colors.border,
+                              backgroundColor: deliveryMode === m ? accentBg : colors.surface0,
+                            }}
+                          >
+                            <Text style={{ color: colors.foreground, fontSize: fontSm }}>
+                              {m === "queue" ? t.paseoQueueSafe : t.paseoInterruptNow}
+                            </Text>
+                          </Pressable>
+                        ))}
+                      </View>
+                    )}
+
+                    {Boolean(previewPrompt) && (
+                      <View
+                        style={{
+                          padding: 8,
+                          borderRadius: 6,
+                          backgroundColor: colors.surface0,
+                          borderWidth: 1,
+                          borderColor: colors.border,
+                        }}
+                      >
+                        <Text numberOfLines={4} style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+                          {previewPrompt}
+                        </Text>
+                      </View>
+                    )}
+
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        flexWrap: "wrap",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        gap: 8,
+                      }}
+                    >
+                      <Pressable
+                        accessibilityRole="button"
+                        disabled={deletingBatch}
+                        onPress={() => void handleClearBatch()}
+                        style={{
+                          paddingHorizontal: 10,
+                          paddingVertical: 6,
+                          borderRadius: 6,
+                          borderWidth: 1,
+                          borderColor: confirmDeleteBatch ? colors.statusDanger : colors.border,
+                          backgroundColor: confirmDeleteBatch ? delBg : colors.surface0,
+                          opacity: deletingBatch ? 0.6 : 1,
+                        }}
+                      >
+                        <Text
+                          style={{
+                            color: confirmDeleteBatch ? colors.statusDanger : colors.foregroundMuted,
+                            fontSize: fontSm,
+                            fontWeight: confirmDeleteBatch ? "600" : "400",
+                          }}
+                        >
+                          {deletingBatch
+                            ? t.paseoDeletingBatch
+                            : confirmDeleteBatch
+                              ? t.paseoConfirmDeleteBatch
+                              : t.paseoDeleteBatch}
+                        </Text>
+                      </Pressable>
+
+                      <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: 8 }}>
+                        <Pressable
+                          accessibilityRole="button"
+                          onPress={() => void copyBatchMarkdown()}
+                          style={{
+                            paddingHorizontal: 10,
+                            paddingVertical: 6,
+                            borderRadius: 6,
+                            backgroundColor: colors.surface0,
+                            borderWidth: 1,
+                            borderColor: colors.border,
+                          }}
+                        >
+                          <Text style={{ color: colors.foreground, fontSize: fontSm }}>{t.btnCopyMarkdown}</Text>
+                        </Pressable>
+                        {Boolean(liveComposer) && (
+                          <Pressable
+                            accessibilityRole="button"
+                            onPress={() => void attachBatchToComposer()}
+                            style={{
+                              paddingHorizontal: 10,
+                              paddingVertical: 6,
+                              borderRadius: 6,
+                              backgroundColor: colors.surface0,
+                              borderWidth: 1,
+                              borderColor: colors.accent,
+                            }}
+                          >
+                            <Text style={{ color: colors.foreground, fontSize: fontSm, fontWeight: "500" }}>
+                              {t.btnAttachPill}
+                            </Text>
+                          </Pressable>
+                        )}
+                        <Pressable
+                          accessibilityRole="button"
+                          disabled={!canSend}
+                          onPress={() => void submitBatchReview()}
+                          style={
+                            {
+                              paddingHorizontal: 14,
+                              paddingVertical: 6,
+                              borderRadius: 6,
+                              backgroundColor: canSend ? colors.accent : colors.surface0,
+                              borderWidth: 1,
+                              borderColor: canSend ? colors.accent : colors.border,
+                              opacity: canSend ? 1 : 0.55,
+                              ...(canSend ? neonGlow : {}),
+                            } as never
+                          }
+                        >
+                          <Text
+                            style={{
+                              color: canSend ? accentBtnText : colors.foregroundMuted,
+                              fontSize: fontSm,
+                              fontWeight: "600",
+                            }}
+                          >
+                            {sending ? t.paseoSending : t.btnSendToAgent(draftCount)}
+                          </Text>
+                        </Pressable>
+                      </View>
+                    </View>
+                  </>
+                ) : (
+                  <Text style={{ color: colors.foregroundMuted, fontSize: fontSm }}>
+                    {t.paseoNoPendingDrafts}
+                  </Text>
+                )}
+              </>
+            )}
+
+            {drawerTab === "comments" && (
+              <>
+                {pendingRows.length === 0 ? (
+                  <Text style={{ color: colors.foregroundMuted, fontSize: fontSm }}>
+                    {t.paseoCommentsEmpty}
+                  </Text>
+                ) : (
+                  pendingRows.map((row) => {
+                    const isEditing = editingItemKey === row.key;
+                    return (
+                      <View
+                        key={row.key}
+                        style={{
+                          padding: 8,
+                          borderRadius: 6,
+                          borderWidth: 1,
+                          borderColor: isEditing ? colors.accent : colors.border,
+                          backgroundColor: colors.surface0,
+                          gap: 6,
+                        }}
+                      >
+                        <View
+                          style={{
+                            flexDirection: "row",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 8,
+                          }}
+                        >
+                          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
+                            {row.kind === "general" ? (
+                              <Text style={{ color: colors.accent, fontSize: 12, fontWeight: "600" }}>
+                                {t.paseoGeneralCommentLabel}
+                              </Text>
+                            ) : (
+                              <Pressable
+                                accessibilityRole="button"
+                                onPress={() => {
+                                  setSelectedKey(row.pathKey);
+                                  if (isNarrowPane) setMobileView("diff");
+                                }}
+                                style={{ flex: 1, minWidth: 0 }}
+                              >
+                                <Text numberOfLines={1} style={{ color: colors.accent, fontSize: 12, fontWeight: "500" }}>
+                                  {row.label}
+                                  {row.kind === "line" ? ` · ${row.lineMeta}` : ` · ${t.paseoFileNoteTag}`}
+                                  {row.kind === "line" && row.drifted ? " ⚠" : ""}
+                                </Text>
+                              </Pressable>
+                            )}
+                          </View>
+                          {!isEditing && (
+                            <View style={{ flexDirection: "row", gap: 6, flexShrink: 0 }}>
+                              <Pressable
+                                accessibilityRole="button"
+                                onPress={() => {
+                                  setEditingItemKey(row.key);
+                                  setEditingItemText(row.body);
+                                }}
+                                style={{ paddingHorizontal: 6, paddingVertical: 2 }}
+                              >
+                                <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+                                  {t.paseoEdit}
+                                </Text>
+                              </Pressable>
+                              <Pressable
+                                accessibilityRole="button"
+                                onPress={() => {
+                                  if (row.kind === "general") {
+                                    setGeneralComment("");
+                                    void persistProgress("", toInputMap(progress));
+                                  } else if (row.kind === "file") {
+                                    saveFileComment(row.pathKey, "");
+                                  } else {
+                                    removeLineComment(row.pathKey, row.commentId);
+                                  }
+                                }}
+                                style={{ paddingHorizontal: 6, paddingVertical: 2 }}
+                              >
+                                <Text style={{ color: colors.statusDanger, fontSize: 12 }}>
+                                  {t.btnDelete}
+                                </Text>
+                              </Pressable>
+                            </View>
+                          )}
+                        </View>
+                        {isEditing ? (
+                          <View style={{ gap: 6 }}>
+                            <TextInput
+                              multiline
+                              autoFocus
+                              value={editingItemText}
+                              onChangeText={setEditingItemText}
+                              style={{
+                                color: colors.foreground,
+                                backgroundColor: colors.surface1,
+                                borderWidth: 1,
+                                borderColor: colors.accent,
+                                borderRadius: 6,
+                                padding: 6,
+                                minHeight: 40,
+                                fontSize: fontSm,
+                              }}
+                            />
+                            <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 6 }}>
+                              <Pressable
+                                accessibilityRole="button"
+                                onPress={() => {
+                                  setEditingItemKey(null);
+                                  setEditingItemText("");
+                                }}
+                                style={{ paddingHorizontal: 8, paddingVertical: 3 }}
+                              >
+                                <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+                                  {t.btnCancel}
+                                </Text>
+                              </Pressable>
+                              <Pressable
+                                accessibilityRole="button"
+                                onPress={() => {
+                                  if (row.kind === "general") {
+                                    setGeneralComment(editingItemText);
+                                    void persistProgress(editingItemText, toInputMap(progress));
+                                  } else if (row.kind === "file") {
+                                    saveFileComment(row.pathKey, editingItemText);
+                                  } else {
+                                    editLineComment(row.pathKey, row.commentId, editingItemText);
+                                  }
+                                  setEditingItemKey(null);
+                                  setEditingItemText("");
+                                }}
+                                style={{
+                                  paddingHorizontal: 10,
+                                  paddingVertical: 3,
+                                  borderRadius: 4,
+                                  backgroundColor: colors.accent,
+                                }}
+                              >
+                                <Text style={{ color: accentBtnText, fontSize: 12, fontWeight: "600" }}>
+                                  {t.paseoSave}
+                                </Text>
+                              </Pressable>
+                            </View>
+                          </View>
+                        ) : (
+                          <Text style={{ color: colors.foreground, fontSize: fontSm }}>
+                            {row.body}
+                          </Text>
+                        )}
+                      </View>
+                    );
+                  })
+                )}
+              </>
+            )}
+
+            {drawerTab === "history" && (
+              <>
+                {sentHistory.length === 0 ? (
+                  <Text style={{ color: colors.foregroundMuted, fontSize: fontSm }}>
+                    {t.paseoNoSentHistory}
+                  </Text>
+                ) : (
+                  sentHistory.map((item) => {
+                    const expanded = expandedHistoryId === item.id;
+                    return (
+                      <View
+                        key={item.id}
+                        style={{
+                          padding: 8,
+                          borderRadius: 6,
+                          borderWidth: 1,
+                          borderColor: colors.border,
+                          backgroundColor: colors.surface0,
+                          gap: 6,
+                        }}
+                      >
+                        <View
+                          style={{
+                            flexDirection: "row",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 8,
+                          }}
+                        >
+                          <Text numberOfLines={1} style={{ flex: 1, color: colors.foreground, fontSize: 12 }}>
+                            {formatShortTime(item.sentAt)} · {item.commentCount} {lang === "zh" ? "条" : "item(s)"}
+                            {item.targetAgentTitle ? ` → ${item.targetAgentTitle}` : ""}
+                          </Text>
+                          <View style={{ flexDirection: "row", gap: 6, flexShrink: 0 }}>
+                            <Pressable
+                              accessibilityRole="button"
+                              onPress={() => setExpandedHistoryId(expanded ? null : item.id)}
+                              style={{ paddingHorizontal: 6, paddingVertical: 2 }}
+                            >
+                              <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+                                {expanded ? t.paseoHidePrompt : t.paseoViewPrompt}
+                              </Text>
+                            </Pressable>
+                            <Pressable
+                              accessibilityRole="button"
+                              onPress={() => void handleRestoreLast(item.id)}
+                              style={{
+                                paddingHorizontal: 6,
+                                paddingVertical: 2,
+                                borderRadius: 4,
+                                borderWidth: 1,
+                                borderColor: colors.border,
+                              }}
+                            >
+                              <Text style={{ color: colors.accent, fontSize: 12 }}>
+                                {t.paseoRestoreBatch}
+                              </Text>
+                            </Pressable>
+                          </View>
+                        </View>
+                        {expanded && Boolean(item.prompt) && (
+                          <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+                            {item.prompt}
+                          </Text>
+                        )}
+                      </View>
+                    );
+                  })
+                )}
+              </>
+            )}
+          </View>
+        </ScrollView>
       </View>
-    </ScrollView>
-  );
+    );
+  };
 
   return (
     <View
       onLayout={(ev) => {
         const w = Math.round(ev.nativeEvent.layout.width);
+        const h = Math.round(ev.nativeEvent.layout.height);
         if (w > 0) {
           setContainerWidth((prev) => (Math.abs(w - prev) >= 8 ? w : prev));
+        }
+        if (h > 0) {
+          setContainerHeight((prev) => (Math.abs(h - prev) >= 8 ? h : prev));
         }
       }}
       style={{
@@ -3765,6 +4727,15 @@ export function MultiRepoDiffPanel({
         backgroundColor: colors.surface0,
       }}
     >
+      {/* Razor-thin Top Cyberpunk Neon Accent Bar */}
+      {cyberMode && (
+        <View style={{ flexDirection: "row", height: 2, width: "100%" }}>
+          <View style={{ flex: 2, backgroundColor: CYBER_COLORS.accent }} />
+          <View style={{ flex: 1, backgroundColor: CYBER_VIOLET }} />
+          <View style={{ flex: 1, backgroundColor: CYBER_MAGENTA }} />
+        </View>
+      )}
+
       {/* Top Workspace Header */}
       <View
         style={{
@@ -3886,7 +4857,7 @@ export function MultiRepoDiffPanel({
                   >
                     <Text
                       style={{
-                        color: colors.foreground,
+                        color: active ? accentBtnText : colors.foreground,
                         fontSize: 12,
                         fontWeight: active ? "600" : "400",
                       }}
@@ -3914,41 +4885,98 @@ export function MultiRepoDiffPanel({
               {loadingScan ? t.scanningBtn : t.refreshBtn}
             </Text>
           </Pressable>
-          {hasLastSent && draftCount === 0 && (
+          {(sentHistory.length > 0 || hasLastSent) && (
             <Pressable
               accessibilityRole="button"
-              onPress={() => void handleRestoreLast()}
+              onPress={() => {
+                if (sendOpen && drawerTab === "history") {
+                  setSendOpen(false);
+                  if (isNarrowPane) setMobileView("diff");
+                } else {
+                  setSendOpen(true);
+                  setDrawerTab("history");
+                  setConfirmDeleteBatch(false);
+                  setEditingItemKey(null);
+                  if (isNarrowPane) setMobileView("send");
+                }
+              }}
               style={{
                 paddingHorizontal: 8,
                 paddingVertical: 4,
                 borderRadius: 6,
                 borderWidth: 1,
-                borderColor: colors.border,
-                backgroundColor: colors.surface0,
+                borderColor: sendOpen && drawerTab === "history" ? colors.accent : colors.border,
+                backgroundColor: sendOpen && drawerTab === "history" ? accentBg : colors.surface0,
               }}
             >
               <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: fontSm }}>
-                {t.restoreLast}
+                {t.paseoSentHistoryBtn(sentHistory.length || 1)}
               </Text>
             </Pressable>
           )}
           <Pressable
             accessibilityRole="button"
-            onPress={() => void openSendPanel()}
-            style={{
-              paddingHorizontal: 10,
-              paddingVertical: 4,
-              borderRadius: 6,
-              backgroundColor: draftCount > 0 ? colors.accent : colors.surface0,
-              borderWidth: 1,
-              borderColor: draftCount > 0 ? colors.accent : colors.border,
+            onPress={() => {
+              if (sendOpen && drawerTab === "send") {
+                setSendOpen(false);
+                if (isNarrowPane) setMobileView("diff");
+              } else {
+                void openSendPanel({ tab: draftCount > 0 ? "send" : "history" });
+              }
             }}
+            style={
+              {
+                paddingHorizontal: 10,
+                paddingVertical: 4,
+                borderRadius: 6,
+                backgroundColor:
+                  draftCount > 0
+                    ? cyberMode
+                      ? CYBER_MAGENTA
+                      : colors.accent
+                    : colors.surface0,
+                borderWidth: 1,
+                borderColor:
+                  draftCount > 0
+                    ? cyberMode
+                      ? CYBER_MAGENTA
+                      : colors.accent
+                    : colors.border,
+                ...(draftCount > 0 ? magentaGlow : {}),
+              } as never
+            }
           >
             <Text
               numberOfLines={1}
-              style={{ color: colors.foreground, fontSize: fontSm, fontWeight: "600" }}
+              style={{
+                color: draftCount > 0 ? "#FFFFFF" : colors.foreground,
+                fontSize: fontSm,
+                fontWeight: "600",
+              }}
             >
               {t.btnBatchSend(draftCount)}
+            </Text>
+          </Pressable>
+
+          {/* Cyberpunk / Native Theme Toggle */}
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={cyberMode ? "切换原生主题" : "切换赛博朋克主题"}
+            onPress={() => setCyberMode((v) => !v)}
+            style={
+              {
+                paddingHorizontal: 7,
+                paddingVertical: 4,
+                borderRadius: 6,
+                borderWidth: 1,
+                borderColor: cyberMode ? CYBER_COLORS.accent : colors.border,
+                backgroundColor: cyberMode ? accentBg : colors.surface0,
+                ...(cyberMode ? neonGlow : {}),
+              } as never
+            }
+          >
+            <Text style={{ color: cyberMode ? CYBER_COLORS.accent : colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>
+              {cyberMode ? "⚡" : "◐"}
             </Text>
           </Pressable>
 
@@ -3985,7 +5013,7 @@ export function MultiRepoDiffPanel({
                 >
                   <Text
                     style={{
-                      color: colors.foreground,
+                      color: active ? accentBtnText : colors.foreground,
                       fontSize: 12,
                       fontWeight: active ? "600" : "400",
                     }}

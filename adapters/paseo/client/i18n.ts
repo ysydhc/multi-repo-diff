@@ -159,6 +159,37 @@ export interface UiMessages {
   paseoSendHeading: (count: number) => string;
   paseoTargetAgent: string;
   paseoNewAgent: string;
+  paseoTargetPinnedBadge: string;
+  paseoTargetMatchedBadge: string;
+  paseoTargetMultiBadge: string;
+  paseoTargetPickPlaceholder: (count: number) => string;
+  paseoTargetMultiWarning: (count: number) => string;
+  paseoTargetPinnedMissingWarning: string;
+  paseoTargetBatchTag: string;
+  paseoTargetAutoTabTag: string;
+  paseoDeleteBatch: string;
+  paseoConfirmDeleteBatch: string;
+  paseoSentHistoryBtn: (count: number) => string;
+  paseoSentHistoryHeading: (count: number) => string;
+  paseoNoPendingDrafts: string;
+  paseoViewPrompt: string;
+  paseoHidePrompt: string;
+  paseoRestoreBatch: string;
+  paseoBatchDeleted: string;
+  paseoDeletingBatch: string;
+  paseoPickTargetFirst: string;
+  paseoTabSend: (count: number) => string;
+  paseoTabComments: (count: number) => string;
+  paseoTabHistory: (count: number) => string;
+  paseoCommentsEmpty: string;
+  paseoGeneralCommentLabel: string;
+  paseoFileNoteTag: string;
+  paseoEdit: string;
+  paseoSave: string;
+  paseoJumpToFile: string;
+  paseoNoSentHistory: string;
+  paseoExpandDrawer: string;
+  paseoRestoreDrawer: string;
   paseoIfBusy: string;
   paseoQueueSafe: string;
   paseoInterruptNow: string;
@@ -337,8 +368,41 @@ const ZH_MESSAGES: UiMessages = {
   mobileTabDiff: "差异",
   paseoRepoFileCount: (r, f) => `${r} 个仓库 · ${f} 个改动文件`,
   paseoSendHeading: (n) => `批量发送审查意见给 Agent（共 ${n} 条）`,
-  paseoTargetAgent: "目标会话：",
+  paseoTargetAgent: "目标对话：",
   paseoNewAgent: "+ 新建会话",
+  paseoTargetPinnedBadge: "已锁定",
+  paseoTargetMatchedBadge: "匹配 Batch",
+  paseoTargetMultiBadge: "需选择",
+  paseoTargetPickPlaceholder: (n) => `请选择目标对话（匹配到 ${n} 个）`,
+  paseoTargetMultiWarning: (n) =>
+    `当前 Batch 涉及 ${n} 个对话，请先选择一个目标对话或新开对话。`,
+  paseoTargetPinnedMissingWarning:
+    "左侧锁定的会话未在当前工作区对话列表中找到，请选择目标对话或新开对话。",
+  paseoTargetBatchTag: "Batch",
+  paseoTargetAutoTabTag: "当前页签",
+  paseoDeleteBatch: "删除 Batch",
+  paseoConfirmDeleteBatch: "确认删除!",
+  paseoSentHistoryBtn: (n) => `历史 (${n})`,
+  paseoSentHistoryHeading: (n) => `已发送历史 (${n})`,
+  paseoNoPendingDrafts: "暂无待发送的批注。已发送的 Batch 已归档至下方历史。",
+  paseoViewPrompt: "查看内容",
+  paseoHidePrompt: "收起内容",
+  paseoRestoreBatch: "恢复到草稿",
+  paseoBatchDeleted: "已删除当前 Batch 的待发送批注。",
+  paseoDeletingBatch: "删除中...",
+  paseoPickTargetFirst: "请先选择一个目标对话，或选择「新建会话」。",
+  paseoTabSend: (n) => `发送 (${n})`,
+  paseoTabComments: (n) => `评论列表 (${n})`,
+  paseoTabHistory: (n) => `历史 (${n})`,
+  paseoCommentsEmpty: "暂无待发送评论，点击代码行即可添加批注。",
+  paseoGeneralCommentLabel: "跨仓库整体说明",
+  paseoFileNoteTag: "文件备注",
+  paseoEdit: "编辑",
+  paseoSave: "保存",
+  paseoJumpToFile: "定位文件",
+  paseoNoSentHistory: "暂无已发送历史记录。",
+  paseoExpandDrawer: "放大",
+  paseoRestoreDrawer: "还原",
   paseoIfBusy: "若正忙：",
   paseoQueueSafe: "当前轮结束后排队（安全）",
   paseoInterruptNow: "立即打断并处理",
@@ -515,6 +579,39 @@ const EN_MESSAGES: UiMessages = {
   paseoSendHeading: (n) => `Batch Send Review to Agent (${n} item${n === 1 ? "" : "s"})`,
   paseoTargetAgent: "Target Agent:",
   paseoNewAgent: "+ New Agent",
+  paseoTargetPinnedBadge: "Pinned",
+  paseoTargetMatchedBadge: "Matched",
+  paseoTargetMultiBadge: "Choose",
+  paseoTargetPickPlaceholder: (n) => `Select target agent (${n} matched)`,
+  paseoTargetMultiWarning: (n) =>
+    `This batch touches ${n} conversations. Pick a target agent or start a new one.`,
+  paseoTargetPinnedMissingWarning:
+    "Pinned session was not found in this workspace's agent list. Pick a target or start a new agent.",
+  paseoTargetBatchTag: "Batch",
+  paseoTargetAutoTabTag: "Active Tab",
+  paseoDeleteBatch: "Delete Batch",
+  paseoConfirmDeleteBatch: "Confirm Delete!",
+  paseoSentHistoryBtn: (n) => `History (${n})`,
+  paseoSentHistoryHeading: (n) => `Sent History (${n})`,
+  paseoNoPendingDrafts: "No pending comments. Sent batches are archived below.",
+  paseoViewPrompt: "View",
+  paseoHidePrompt: "Hide",
+  paseoRestoreBatch: "Restore",
+  paseoBatchDeleted: "Cleared pending review batch.",
+  paseoDeletingBatch: "Deleting...",
+  paseoPickTargetFirst: "Select a target agent or choose New Agent first.",
+  paseoTabSend: (n) => `Send (${n})`,
+  paseoTabComments: (n) => `Comments (${n})`,
+  paseoTabHistory: (n) => `History (${n})`,
+  paseoCommentsEmpty: "No pending comments yet. Click any diff line to add one.",
+  paseoGeneralCommentLabel: "Overall batch instruction",
+  paseoFileNoteTag: "File Note",
+  paseoEdit: "Edit",
+  paseoSave: "Save",
+  paseoJumpToFile: "Open",
+  paseoNoSentHistory: "No sent history yet.",
+  paseoExpandDrawer: "Expand",
+  paseoRestoreDrawer: "Restore",
   paseoIfBusy: "If busy:",
   paseoQueueSafe: "Queue after turn (Safe)",
   paseoInterruptNow: "Interrupt immediately",

@@ -12,12 +12,14 @@ import {
   attachSessionAttribution,
   attachVerificationToSnapshot,
   buildHunkHighlightedSpans,
+  clearPendingDrafts,
   computeIntraLineChangedIntervals,
   computeScopedRepoVerifications,
   discardMultiRepoFile,
   discoverRepositories,
   discoverSessionExternalRepoRoots,
   extractAgySessionFromPaseoAgent,
+  findMatchingSessionIdsForPaths,
   formatMultiRepoReviewPrompt,
   getRepoFileContext,
   getRepoFileHunks,
@@ -2480,4 +2482,139 @@ test("TC-20: Open .mrd/verification.json protocol (E2E vs Physical vs Simulator)
     offHunksCov.hunks[0].lines.find((l) => l.newLineNumber === 3)?.coverage,
     undefined,
   );
+});
+
+test("TC-fileHash-parity: getRepoFileHunks matches scanMultiRepoSnapshot fileHash for modified, added, deleted, and untracked files", async (t) => {
+  const sandbox = await mkdtemp(join(tmpdir(), "mrd-hash-parity-"));
+  t.after(() => rm(sandbox, { recursive: true, force: true }));
+
+  const repoDir = join(sandbox, "repo");
+  await initRepoWithCommit(repoDir, {
+    "mod.txt": "line1\nline2\n",
+    "del.txt": "old1\nold2\n",
+  });
+  await writeFile(join(repoDir, "mod.txt"), "line1\nchanged\n");
+  await rm(join(repoDir, "del.txt"));
+  await writeFile(join(repoDir, "add.txt"), "added\n");
+  git(repoDir, ["add", "add.txt"]);
+  await writeFile(join(repoDir, "untracked.txt"), "new\n");
+
+  for (const scope of ["smart", "working", "staged"]) {
+    const snap = await scanMultiRepoSnapshot(repoDir, { scope });
+    assert.ok(snap.files.length > 0, `Expected files for scope=${scope}`);
+    for (const f of snap.files) {
+      const h = await getRepoFileHunks({ rootCwd: repoDir, pathKey: f.pathKey, scope, repos: snap.repos });
+      assert.equal(h.status, "ok", `${scope} ${f.status} ${f.path}`);
+      assert.equal(
+        h.fileHash,
+        f.fileHash,
+        `fileHash mismatch for scope=${scope} status=${f.status} path=${f.path}`,
+      );
+    }
+  }
+});
+
+test("TC-batch-history-and-clear: archive stores sentHistory, clear removes pending drafts, and session ledger lookup matches commented files", async (t) => {
+  const sandbox = await mkdtemp(join(tmpdir(), "mrd-batch-history-"));
+  t.after(() => rm(sandbox, { recursive: true, force: true }));
+
+  const dataDir = join(sandbox, "data");
+  const repoDir = join(sandbox, "repo");
+  await initRepoWithCommit(repoDir, { "a.ts": "const a = 1;\n", "b.ts": "const b = 1;\n" });
+  await writeFile(join(repoDir, "a.ts"), "const a = 2;\n");
+
+  const snap = await scanMultiRepoSnapshot(repoDir, { scope: "working" });
+  const pkA = snap.files[0].pathKey;
+
+  // Save draft + mark file seen
+  const saved1 = await saveWorkspaceDrafts(dataDir, repoDir, {
+    workspaceKey: "",
+    rootPath: repoDir,
+    updatedAt: new Date().toISOString(),
+    generalComment: "batch-1 note",
+    files: {
+      [pkA]: {
+        status: "seen",
+        fileComment: "check a",
+        lineComments: [
+          {
+            id: "lc1",
+            side: "new",
+            startLine: 1,
+            endLine: 1,
+            body: "rename a",
+            createdAt: new Date().toISOString(),
+          },
+        ],
+      },
+    },
+  });
+
+  // Archive batch 1 with target agent metadata
+  const afterSend1 = await archiveAndClearSentDrafts(
+    dataDir,
+    repoDir,
+    "prompt-1",
+    saved1,
+    { targetAgentId: "ag-1", targetAgentTitle: "Agent One", targetSessionId: "sess-1" },
+  );
+  assert.equal(afterSend1.generalComment, "");
+  assert.equal(afterSend1.files[pkA].status, "seen");
+  assert.equal(afterSend1.files[pkA].lineComments.length, 0);
+  assert.equal(afterSend1.files[pkA].fileComment, undefined);
+  assert.equal(afterSend1.sentHistory?.length, 1);
+  assert.equal(afterSend1.sentHistory?.[0].commentCount, 3);
+  assert.equal(afterSend1.sentHistory?.[0].targetAgentTitle, "Agent One");
+
+  // Save batch 2 then delete pending batch (keeps seen status and sentHistory)
+  await saveWorkspaceDrafts(dataDir, repoDir, {
+    ...afterSend1,
+    generalComment: "batch-2 temp",
+    files: {
+      [pkA]: {
+        status: "seen",
+        lineComments: [
+          {
+            id: "lc2",
+            side: "new",
+            startLine: 1,
+            endLine: 1,
+            body: "temp comment",
+            createdAt: new Date().toISOString(),
+          },
+        ],
+      },
+    },
+  });
+  const afterClear = await clearPendingDrafts(dataDir, repoDir);
+  assert.equal(afterClear.generalComment, "");
+  assert.equal(afterClear.files[pkA].status, "seen");
+  assert.equal(afterClear.files[pkA].lineComments.length, 0);
+  assert.equal(afterClear.sentHistory?.length, 1);
+
+  // Restore specific batch from history by id
+  const batch1Id = afterSend1.sentHistory[0].id;
+  const restored = await restoreLastSentDrafts(dataDir, repoDir, batch1Id);
+  assert.equal(restored.generalComment, "batch-1 note");
+  assert.equal(restored.files[pkA].lineComments.length, 1);
+
+  // Session ledger lookup finds session(s) that touched commented pathKeys
+  await recordSessionTurnStart({
+    dataDir,
+    rootCwd: repoDir,
+    sessionId: "sess-match-1",
+    files: [],
+  });
+  await recordSessionTurnEnd({
+    dataDir,
+    rootCwd: repoDir,
+    sessionId: "sess-match-1",
+    files: structuredClone(snap.files),
+  });
+  const matched = await findMatchingSessionIdsForPaths({
+    dataDir,
+    rootCwd: repoDir,
+    pathKeys: [pkA],
+  });
+  assert.ok(matched.includes("sess-match-1"), `Expected sess-match-1 in ${JSON.stringify(matched)}`);
 });

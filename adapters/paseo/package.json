@@ -29,6 +29,7 @@
     "OVERVIEW.md",
     "OVERVIEW.zh-CN.md",
     "LICENSE",
+    "assets/",
     "index.client.tsx",
     "index.server.ts",
     "client/",

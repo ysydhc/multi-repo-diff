@@ -2465,6 +2465,41 @@ export async function attachSessionAttribution(input: {
   });
 }
 
+export async function findMatchingSessionIdsForPaths(input: {
+  dataDir: string;
+  rootCwd: RootTarget;
+  pathKeys: readonly string[];
+}): Promise<string[]> {
+  const targetSet = new Set(input.pathKeys.filter(Boolean));
+  if (targetSet.size === 0) return [];
+  const wsKey = await computeWorkspaceKey(input.rootCwd);
+  const sessionsDir = join(input.dataDir, "sessions");
+  const prefix = `${wsKey}--`;
+  let entries: string[];
+  try {
+    entries = await readdir(sessionsDir);
+  } catch {
+    return [];
+  }
+  const matches: Array<{ sessionId: string; updatedAtMs: number }> = [];
+  for (const name of entries) {
+    if (!name.startsWith(prefix) || !name.endsWith(".json")) continue;
+    try {
+      const raw = await readFile(join(sessionsDir, name), "utf8");
+      const parsed = JSON.parse(raw) as Partial<SessionLedgerFile>;
+      if (!parsed.sessionId || parsed.sessionId === "default-session") continue;
+      const touched = Array.isArray(parsed.touchedPathKeys) ? parsed.touchedPathKeys : [];
+      if (!touched.some((pk) => targetSet.has(pk))) continue;
+      const ms = parsed.updatedAt ? Date.parse(parsed.updatedAt) : 0;
+      matches.push({ sessionId: parsed.sessionId, updatedAtMs: Number.isFinite(ms) ? ms : 0 });
+    } catch {
+      // ignore malformed ledger file
+    }
+  }
+  matches.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+  return matches.map((m) => m.sessionId);
+}
+
 const TEST_ONLY_TOP_SEGMENTS = new Set(["test", "tests", "__tests__", "spec", "specs", "e2e"]);
 
 /**

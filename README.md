@@ -1,10 +1,18 @@
+<p align="center">
+  <img src="adapters/paseo/assets/icon.png" width="96" height="96" alt="Multi-Repo Diff Review Icon" />
+</p>
+
 # Multi-Repo Diff Review (`multi-repo-diff`)
 
 Universal inline code review & batch send-to-agent toolkit for **multi-repository parent folders**, **symlinked repositories**, **Git worktrees**, and **Git submodules**.
 
 Zero business coupling — works on any single Git repository or plain multi-folder workspace hub.
 
+![Multi-Repo Diff Review Banner](adapters/paseo/assets/listing-01-hero.jpg)
+
 ## Architecture
+
+![One Core Multi-Host Architecture](adapters/paseo/assets/listing-03-architecture.jpg)
 
 ```text
 multi-repo-diff/
@@ -21,7 +29,12 @@ multi-repo-diff/
 - **Antigravity Project Binding & Linked Worktree Discovery**: Binds directly to Antigravity Projects (`@project:<id>`) or custom workspace hubs, scans up to 2 directory levels, follows symlinks safely, deduplicates alias symlinks via canonical `realpath`, and automatically discovers external linked Git worktrees (`git worktree list`) plus external repositories edited in the active session.
 - **Smart Branch + Uncommitted Scope (`smart`)**: Surfaces both uncommitted working-tree changes and feature-branch commits ahead of `git merge-base HEAD <trunk>`, while automatically cancelling reverted files.
 - **Session-Scoped Filtering (`当前会话` / `全部会话`)**: Attributes modified files across conversation transcripts, child subagents, shell command windows, and Paseo turn hooks, displaying exact conversation titles.
-- **Line-by-Line Inline Comments & Drift Detection**: Attach comments to added, removed, or multi-line ranges (`Shift+Click`). Computes SHA-256 file state fingerprints and warns (`⚠`) if an agent modifies the file again before you send your review, anchoring via captured code snippets.
+- **Line-by-Line Inline Comments, Editing & Drift Detection**: Attach comments to added, removed, or multi-line ranges (`Shift+Click`), edit or delete directly inside the inline comment card, or manage every pending comment in the **Comments** tab with one-click file jump. Computes SHA-256 file state fingerprints (consistent across `modified` / `added` / `deleted` / `renamed` / `untracked`) and warns (`⚠`) if an agent modifies the file again before sending.
+- **Smart Target Routing, Resizable 3-Tab Drawer & Sent History**: Compact dropdown selector replaces flat pill walls — routes to the left-pinned conversation first (via daemon-side `sessionId → agentId` map), otherwise matches commented files against session ledgers (auto-selects 1 match, warns on multi-match, always offers **+ New Agent**). Drag-to-resize handle + `⤢ Expand / ⤡ Restore` button, instant two-step **Delete Batch** (zero Git rescan), and **Sent History** (last 20 batches) archived only after send succeeds so drafts are never sent twice.
+- **Cyberpunk & Native Theme Switch**: High-contrast dark neon palette by default with a one-click `⚡` toggle back to the host theme.
+
+![Smart Target Routing and 3-Tab Review Drawer](adapters/paseo/assets/listing-02-routing-drawer.jpg)
+
 - **Batch Send to Agent**: Groups inline comments cleanly by repository & branch into structured Markdown, supporting direct chat send, context pill attachment, Queue / Interrupt in Paseo, and 1-click Markdown copy.
 - **Progressive Unit, E2E & Physical Real-Device Verification (`auto | always | off`)**:
   - **Zero-Noise Default (`auto`)**: Unconfigured repositories show **zero** `"Unverified"` badges or stamp buttons out of the box. Badges, per-line coverage gutters, and `Stale` guards light up automatically as soon as standard test reports or `.mrd/verification.json` files are detected (or switch to `Always` for strict gatekeeping, or `Off` to disable completely).

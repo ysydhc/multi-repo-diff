@@ -8,11 +8,13 @@ import {
   archiveAndClearSentDrafts,
   attachSessionAttribution,
   attachVerificationToSnapshot,
+  clearPendingDrafts,
   countDraftComments,
   discardMultiRepoFile,
   discoverRepositories,
   discoverSessionExternalRepoRoots,
   extractAgySessionFromPaseoAgent,
+  findMatchingSessionIdsForPaths,
   formatMultiRepoReviewPrompt,
   getRepoFileContext,
   getRepoFileHunks,
@@ -36,12 +38,15 @@ import {
   type RecentSessionOption,
   type RepoDiffFile,
   type RepoVerificationSummary,
+  type WorkspaceReviewDrafts,
 } from "./server/core/index";
 import {
   mrdApplyHunkRpc,
   mrdBuildPromptRpc,
+  mrdClearDraftsRpc,
   mrdContextRpc,
   mrdDiscardRpc,
+  mrdGetPrefsRpc,
   mrdHunksRpc,
   mrdLangRpc,
   mrdRestoreLastSentRpc,
@@ -53,6 +58,35 @@ import {
   type DiffScope,
   type VerificationDisplayMode,
 } from "./shared/rpc";
+
+function summarizeSentHistory(drafts: WorkspaceReviewDrafts) {
+  if (drafts.sentHistory && drafts.sentHistory.length > 0) {
+    return drafts.sentHistory.map((item) => ({
+      id: item.id,
+      sentAt: item.sentAt,
+      prompt: item.prompt,
+      commentCount: item.commentCount,
+      ...(item.targetAgentId ? { targetAgentId: item.targetAgentId } : {}),
+      ...(item.targetAgentTitle ? { targetAgentTitle: item.targetAgentTitle } : {}),
+      ...(item.targetSessionId ? { targetSessionId: item.targetSessionId } : {}),
+    }));
+  }
+  if (drafts.lastSentBatch) {
+    return [
+      {
+        id: "last-sent",
+        sentAt: drafts.lastSentBatch.sentAt,
+        prompt: drafts.lastSentBatch.prompt,
+        commentCount: countDraftComments({
+          ...drafts,
+          generalComment: drafts.lastSentBatch.generalComment,
+          files: drafts.lastSentBatch.files,
+        }),
+      },
+    ];
+  }
+  return [];
+}
 
 function resolvePluginDataDir(): string {
   const paseoHome = process.env.PASEO_HOME || join(homedir(), ".paseo");
@@ -524,6 +558,23 @@ export default function contribute(server: PluginServerContext) {
     };
   }
 
+  function getAnyCachedFilesForScope(cwd: string, scope: DiffScope): RepoDiffFile[] | null {
+    let best: CachedBaseScan | null = null;
+    for (const [k, entry] of baseScanCacheMap.entries()) {
+      try {
+        const parsed = JSON.parse(k) as { cwd?: string; scope?: string };
+        if (parsed.cwd === cwd && parsed.scope === scope) {
+          if (!best || entry.expiresAt > best.expiresAt) {
+            best = entry;
+          }
+        }
+      } catch {
+        // ignore malformed key
+      }
+    }
+    return best ? best.files : null;
+  }
+
   async function buildPaseoScan(
     cwd: string,
     scope: DiffScope,
@@ -598,7 +649,8 @@ export default function contribute(server: PluginServerContext) {
       generalComment: drafts.generalComment,
       progress: annotateDraftDrift(drafts, sess.files),
       draftCount: countDraftComments(drafts),
-      hasLastSent: Boolean(drafts.lastSentBatch),
+      hasLastSent: Boolean(drafts.lastSentBatch || drafts.sentHistory?.length),
+      sentHistory: summarizeSentHistory(drafts),
       durationMs: scanData.durationMs,
       error: scanData.error,
     };
@@ -668,6 +720,14 @@ export default function contribute(server: PluginServerContext) {
     return { mode: saved };
   });
 
+  server.handle(mrdGetPrefsRpc, async () => {
+    const [lang, verificationMode] = await Promise.all([
+      loadUiLocale(dataDir),
+      loadVerificationMode(dataDir),
+    ]);
+    return { lang, verificationMode };
+  });
+
   server.handle(
     mrdStampRpc,
     async (
@@ -712,43 +772,117 @@ export default function contribute(server: PluginServerContext) {
       generalComment,
       files: sanitizeFileProgressMap(files),
     });
-    const scanData = await getCachedOrLiveScan(cwd, scope, sessionId, [], false);
+    const cachedFiles =
+      getAnyCachedFilesForScope(cwd, scope) ??
+      (await getCachedOrLiveScan(cwd, scope, sessionId, [], false)).files;
     return {
       generalComment: saved.generalComment,
-      progress: annotateDraftDrift(saved, scanData.files),
+      progress: annotateDraftDrift(saved, cachedFiles),
       draftCount: countDraftComments(saved),
-      hasLastSent: Boolean(saved.lastSentBatch),
+      hasLastSent: Boolean(saved.lastSentBatch || saved.sentHistory?.length),
+      sentHistory: summarizeSentHistory(saved),
       updatedAt: saved.updatedAt,
     };
   });
 
   server.handle(
     mrdBuildPromptRpc,
-    async ({ cwd, scope, sessionId, includeViewedSummary, markAsSent }) => {
-      const [scanData, drafts] = await Promise.all([
-        getCachedOrLiveScan(cwd, scope, sessionId, [], false),
-        loadWorkspaceDrafts(dataDir, cwd),
-      ]);
+    async (
+      {
+        cwd,
+        workspaceId,
+        scope,
+        sessionId,
+        includeViewedSummary,
+        markAsSent,
+        targetAgentId,
+        targetAgentTitle,
+        targetSessionId,
+      },
+      ctx,
+    ) => {
+      const drafts = await loadWorkspaceDrafts(dataDir, cwd);
+      const cachedFiles = getAnyCachedFilesForScope(cwd, scope);
+      const liveFiles =
+        cachedFiles ?? (await getCachedOrLiveScan(cwd, scope, sessionId, [], false)).files;
       const built = formatMultiRepoReviewPrompt({
         drafts,
-        liveFiles: scanData.files,
+        liveFiles,
         includeViewedSummary,
       });
       if (markAsSent && built.prompt) {
-        await archiveAndClearSentDrafts(dataDir, cwd, built.prompt, drafts);
+        const archived = await archiveAndClearSentDrafts(dataDir, cwd, built.prompt, drafts, {
+          targetAgentId,
+          targetAgentTitle,
+          targetSessionId,
+        });
+        return {
+          ...built,
+          sentHistory: summarizeSentHistory(archived),
+          draftCount: countDraftComments(archived),
+        };
       }
-      return built;
+      const commentedPathKeys = Object.entries(drafts.files)
+        .filter(([, p]) => p.lineComments.length > 0 || Boolean(p.fileComment?.trim()))
+        .map(([pk]) => pk);
+      const matchedSessionIds = await findMatchingSessionIdsForPaths({
+        dataDir,
+        rootCwd: cwd,
+        pathKeys: commentedPathKeys,
+      });
+
+      const sessionAgentIdMap: Record<string, string> = {};
+      if (ctx?.paseo?.agents?.list) {
+        try {
+          const listed = await ctx.paseo.agents.list();
+          const wsCandidates = listed.entries
+            .map(({ agent }) => agent as unknown as Record<string, unknown>)
+            .filter(
+              (a) =>
+                (!workspaceId || a.workspaceId === workspaceId) &&
+                !isNoisePaseoAgent(a),
+            );
+          await Promise.all(
+            wsCandidates.map(async (cand) => {
+              const id = typeof cand.id === "string" ? cand.id : "";
+              if (!id) return;
+              const meta = await resolveSinglePaseoAgentMeta(id, ctx.paseo, cand);
+              sessionAgentIdMap[id] = id;
+              if (meta.mappedSessionId) {
+                sessionAgentIdMap[meta.mappedSessionId] = id;
+              }
+            }),
+          );
+        } catch {
+          // ignore optional Paseo listing error
+        }
+      }
+      return { ...built, matchedSessionIds, sessionAgentIdMap };
     },
   );
 
-  server.handle(mrdRestoreLastSentRpc, async ({ cwd, scope, sessionId }) => {
-    const restored = await restoreLastSentDrafts(dataDir, cwd);
-    const scanData = await getCachedOrLiveScan(cwd, scope, sessionId, [], false);
+  server.handle(mrdClearDraftsRpc, async ({ cwd }) => {
+    const cleared = await clearPendingDrafts(dataDir, cwd);
+    return {
+      generalComment: cleared.generalComment,
+      progress: annotateDraftDrift(cleared, []),
+      draftCount: countDraftComments(cleared),
+      hasLastSent: Boolean(cleared.lastSentBatch || cleared.sentHistory?.length),
+      sentHistory: summarizeSentHistory(cleared),
+    };
+  });
+
+  server.handle(mrdRestoreLastSentRpc, async ({ cwd, scope, sessionId, batchId }) => {
+    const restored = await restoreLastSentDrafts(dataDir, cwd, batchId);
+    const cachedFiles =
+      getAnyCachedFilesForScope(cwd, scope) ??
+      (await getCachedOrLiveScan(cwd, scope, sessionId, [], false)).files;
     return {
       generalComment: restored.generalComment,
-      progress: annotateDraftDrift(restored, scanData.files),
+      progress: annotateDraftDrift(restored, cachedFiles),
       draftCount: countDraftComments(restored),
-      hasLastSent: Boolean(restored.lastSentBatch),
+      hasLastSent: Boolean(restored.lastSentBatch || restored.sentHistory?.length),
+      sentHistory: summarizeSentHistory(restored),
     };
   });
 

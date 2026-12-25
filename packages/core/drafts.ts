@@ -6,8 +6,11 @@ import type {
   DraftLineComment,
   FileReviewProgress,
   RepoDiffFile,
+  SentBatchRecord,
   WorkspaceReviewDrafts,
 } from "./types.ts";
+
+const MAX_SENT_HISTORY = 20;
 
 const workspaceLocks = new Map<string, Promise<unknown>>();
 
@@ -104,6 +107,54 @@ export function emptyWorkspaceDrafts(workspaceKey: string, rootPath: string): Wo
   };
 }
 
+function sanitizeSentHistory(raw: unknown): SentBatchRecord[] {
+  if (!Array.isArray(raw)) return [];
+  const out: SentBatchRecord[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const r = item as Record<string, unknown>;
+    const files = sanitizeFileProgressMap(r.files);
+    const generalComment = typeof r.generalComment === "string" ? r.generalComment : "";
+    const rawCount = Number(r.commentCount);
+    const commentCount = Number.isFinite(rawCount) && rawCount >= 0
+      ? Math.trunc(rawCount)
+      : countDraftCommentsFromParts(generalComment, files);
+    out.push({
+      id: typeof r.id === "string" && r.id ? r.id : `batch_${randomUUID().slice(0, 8)}`,
+      sentAt: typeof r.sentAt === "string" ? r.sentAt : new Date().toISOString(),
+      prompt: typeof r.prompt === "string" ? r.prompt : "",
+      generalComment,
+      files,
+      commentCount,
+      ...(typeof r.targetAgentId === "string" && r.targetAgentId
+        ? { targetAgentId: r.targetAgentId }
+        : {}),
+      ...(typeof r.targetAgentTitle === "string" && r.targetAgentTitle
+        ? { targetAgentTitle: r.targetAgentTitle }
+        : {}),
+      ...(typeof r.targetSessionId === "string" && r.targetSessionId
+        ? { targetSessionId: r.targetSessionId }
+        : {}),
+    });
+    if (out.length >= MAX_SENT_HISTORY) break;
+  }
+  return out;
+}
+
+function countDraftCommentsFromParts(
+  generalComment: string,
+  files: Record<string, FileReviewProgress>,
+): number {
+  let count = generalComment.trim() ? 1 : 0;
+  for (const prog of Object.values(files)) {
+    if (prog.fileComment?.trim()) count += 1;
+    for (const lc of prog.lineComments) {
+      if (lc.body.trim()) count += 1;
+    }
+  }
+  return count;
+}
+
 async function readDraftsUnlocked(
   dataDir: string,
   key: string,
@@ -120,6 +171,7 @@ async function readDraftsUnlocked(
       parsed.lastSentBatch && typeof parsed.lastSentBatch === "object"
         ? (parsed.lastSentBatch as Record<string, unknown>)
         : null;
+    const sentHistory = sanitizeSentHistory(parsed.sentHistory);
     return {
       workspaceKey: key,
       rootPath: rootCwd,
@@ -137,6 +189,7 @@ async function readDraftsUnlocked(
             },
           }
         : {}),
+      ...(sentHistory.length > 0 ? { sentHistory } : {}),
     };
   } catch {
     return emptyWorkspaceDrafts(key, rootCwd);
@@ -189,6 +242,11 @@ export async function archiveAndClearSentDrafts(
   rootCwd: RootTarget,
   prompt: string,
   sentSnapshot?: WorkspaceReviewDrafts,
+  meta?: {
+    targetAgentId?: string;
+    targetAgentTitle?: string;
+    targetSessionId?: string;
+  },
 ): Promise<WorkspaceReviewDrafts> {
   const key = await computeWorkspaceKey(rootCwd);
   const label = formatRootLabel(rootCwd);
@@ -227,19 +285,58 @@ export async function archiveAndClearSentDrafts(
 
     const nextGeneral =
       live.generalComment !== basis.generalComment ? live.generalComment : "";
+    const nowIso = new Date().toISOString();
+    const record: SentBatchRecord = {
+      id: `batch_${randomUUID().slice(0, 8)}`,
+      sentAt: nowIso,
+      prompt,
+      generalComment: basis.generalComment,
+      files: basis.files,
+      commentCount: countDraftCommentsFromParts(basis.generalComment, basis.files),
+      ...(meta?.targetAgentId ? { targetAgentId: meta.targetAgentId } : {}),
+      ...(meta?.targetAgentTitle ? { targetAgentTitle: meta.targetAgentTitle } : {}),
+      ...(meta?.targetSessionId ? { targetSessionId: meta.targetSessionId } : {}),
+    };
+    const nextHistory = [record, ...(live.sentHistory ?? [])].slice(0, MAX_SENT_HISTORY);
 
     return writeDraftsUnlocked(dataDir, key, label, {
       workspaceKey: key,
       rootPath: label,
-      updatedAt: new Date().toISOString(),
+      updatedAt: nowIso,
       generalComment: nextGeneral,
       files: mergedFiles,
       lastSentBatch: {
-        sentAt: new Date().toISOString(),
+        sentAt: nowIso,
         prompt,
         generalComment: basis.generalComment,
         files: basis.files,
       },
+      sentHistory: nextHistory,
+    });
+  });
+}
+
+export async function clearPendingDrafts(
+  dataDir: string,
+  rootCwd: RootTarget,
+): Promise<WorkspaceReviewDrafts> {
+  const key = await computeWorkspaceKey(rootCwd);
+  const label = formatRootLabel(rootCwd);
+  return withWorkspaceLock(key, async () => {
+    const live = await readDraftsUnlocked(dataDir, key, label);
+    const cleanedFiles: Record<string, FileReviewProgress> = {};
+    for (const [pathKey, prog] of Object.entries(live.files)) {
+      if (prog.status === "seen" || prog.status === "ignored") {
+        cleanedFiles[pathKey] = {
+          status: prog.status,
+          lineComments: [],
+        };
+      }
+    }
+    return writeDraftsUnlocked(dataDir, key, label, {
+      ...live,
+      generalComment: "",
+      files: cleanedFiles,
     });
   });
 }
@@ -247,16 +344,21 @@ export async function archiveAndClearSentDrafts(
 export async function restoreLastSentDrafts(
   dataDir: string,
   rootCwd: RootTarget,
+  batchId?: string,
 ): Promise<WorkspaceReviewDrafts> {
   const key = await computeWorkspaceKey(rootCwd);
   const label = formatRootLabel(rootCwd);
   return withWorkspaceLock(key, async () => {
     const current = await readDraftsUnlocked(dataDir, key, label);
-    if (!current.lastSentBatch) return current;
+    const fromHistory = batchId
+      ? current.sentHistory?.find((item) => item.id === batchId)
+      : undefined;
+    const target = fromHistory ?? current.lastSentBatch;
+    if (!target) return current;
     return writeDraftsUnlocked(dataDir, key, label, {
       ...current,
-      generalComment: current.lastSentBatch.generalComment,
-      files: current.lastSentBatch.files,
+      generalComment: target.generalComment,
+      files: target.files,
     });
   });
 }
@@ -299,12 +401,5 @@ export function annotateDraftDrift(
 }
 
 export function countDraftComments(drafts: WorkspaceReviewDrafts): number {
-  let count = drafts.generalComment.trim() ? 1 : 0;
-  for (const prog of Object.values(drafts.files)) {
-    if (prog.fileComment?.trim()) count += 1;
-    for (const lc of prog.lineComments) {
-      if (lc.body.trim()) count += 1;
-    }
-  }
-  return count;
+  return countDraftCommentsFromParts(drafts.generalComment, drafts.files);
 }

@@ -129,6 +129,16 @@ export const AnnotatedFileProgressSchema = z.object({
   lineComments: z.array(AnnotatedLineCommentSchema),
 });
 
+export const SentBatchSummarySchema = z.object({
+  id: z.string(),
+  sentAt: z.string(),
+  prompt: z.string(),
+  commentCount: z.number().int().nonnegative(),
+  targetAgentId: z.string().optional(),
+  targetAgentTitle: z.string().optional(),
+  targetSessionId: z.string().optional(),
+});
+
 export const mrdScanRpc = defineRpc({
   name: "mrd.scan",
   input: z.object({
@@ -154,6 +164,7 @@ export const mrdScanRpc = defineRpc({
     progress: z.record(z.string(), AnnotatedFileProgressSchema),
     draftCount: z.number().int().nonnegative(),
     hasLastSent: z.boolean(),
+    sentHistory: z.array(SentBatchSummarySchema).optional(),
     durationMs: z.number().nonnegative(),
     error: z.string().nullable(),
   }),
@@ -214,6 +225,7 @@ export const mrdSaveDraftRpc = defineRpc({
     progress: z.record(z.string(), AnnotatedFileProgressSchema),
     draftCount: z.number().int().nonnegative(),
     hasLastSent: z.boolean(),
+    sentHistory: z.array(SentBatchSummarySchema).optional(),
     updatedAt: z.string(),
   }),
 });
@@ -222,20 +234,28 @@ export const mrdBuildPromptRpc = defineRpc({
   name: "mrd.prompt",
   input: z.object({
     cwd: z.string().min(1),
+    workspaceId: z.string().optional(),
     scope: DiffScopeSchema.default("smart"),
     sessionId: z.string().optional(),
     includeViewedSummary: z.boolean().default(true),
     markAsSent: z.boolean().default(false),
+    targetAgentId: z.string().optional(),
+    targetAgentTitle: z.string().optional(),
+    targetSessionId: z.string().optional(),
   }),
   output: z.object({
     prompt: z.string(),
     actionableCount: z.number().int().nonnegative(),
     driftedCount: z.number().int().nonnegative(),
+    matchedSessionIds: z.array(z.string()).optional(),
+    sessionAgentIdMap: z.record(z.string(), z.string()).optional(),
+    sentHistory: z.array(SentBatchSummarySchema).optional(),
+    draftCount: z.number().int().nonnegative().optional(),
   }),
 });
 
-export const mrdRestoreLastSentRpc = defineRpc({
-  name: "mrd.restore",
+export const mrdClearDraftsRpc = defineRpc({
+  name: "mrd.clear",
   input: z.object({
     cwd: z.string().min(1),
     scope: DiffScopeSchema.default("smart"),
@@ -246,6 +266,24 @@ export const mrdRestoreLastSentRpc = defineRpc({
     progress: z.record(z.string(), AnnotatedFileProgressSchema),
     draftCount: z.number().int().nonnegative(),
     hasLastSent: z.boolean(),
+    sentHistory: z.array(SentBatchSummarySchema).optional(),
+  }),
+});
+
+export const mrdRestoreLastSentRpc = defineRpc({
+  name: "mrd.restore",
+  input: z.object({
+    cwd: z.string().min(1),
+    scope: DiffScopeSchema.default("smart"),
+    sessionId: z.string().optional(),
+    batchId: z.string().optional(),
+  }),
+  output: z.object({
+    generalComment: z.string(),
+    progress: z.record(z.string(), AnnotatedFileProgressSchema),
+    draftCount: z.number().int().nonnegative(),
+    hasLastSent: z.boolean(),
+    sentHistory: z.array(SentBatchSummarySchema).optional(),
   }),
 });
 
@@ -324,6 +362,7 @@ export const mrdStampRpc = defineRpc({
     progress: z.record(z.string(), AnnotatedFileProgressSchema),
     draftCount: z.number().int().nonnegative(),
     hasLastSent: z.boolean(),
+    sentHistory: z.array(SentBatchSummarySchema).optional(),
     durationMs: z.number().nonnegative(),
     error: z.string().nullable(),
   }),
@@ -346,6 +385,15 @@ export const mrdVerModeRpc = defineRpc({
   }),
   output: z.object({
     mode: VerificationDisplayModeSchema,
+  }),
+});
+
+export const mrdGetPrefsRpc = defineRpc({
+  name: "mrd.prefs",
+  input: z.object({}),
+  output: z.object({
+    lang: UiLocaleSchema,
+    verificationMode: VerificationDisplayModeSchema,
   }),
 });
 
